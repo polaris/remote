@@ -3,6 +3,8 @@
 
 #include "unique_function.h"
 #include "../context.h"
+#include "../generator.h"
+#include "../procedure.h"
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
@@ -16,6 +18,7 @@
 #include <concepts>
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -44,8 +47,20 @@ struct awaitable_value<boost::asio::awaitable<T, Executor>> {
     using type = T;
 };
 
+/// Whether a handler that returns Value serves a procedure that returns Result: Value converts
+/// to Result, or Result is void, which ignores Value. For a stream, Value is a generator of
+/// items that convert to those of the stream.
 template<typename Result, typename Value>
-concept returns = std::is_void_v<Result> || std::is_convertible_v<Value, Result>;
+struct serves_result : std::bool_constant<std::is_void_v<Result> || std::is_convertible_v<Value, Result>> {};
+
+template<typename T, typename Value>
+struct serves_result<stream<T>, Value> : std::false_type {};
+
+template<typename T, typename U>
+struct serves_result<stream<T>, generator<U>> : std::bool_constant<std::is_convertible_v<U, T>> {};
+
+template<typename Result, typename Value>
+concept returns = serves_result<Result, Value>::value;
 
 /// Holds if Handler can be called with the values and returns the result, or an awaitable of
 /// the result.
@@ -59,7 +74,7 @@ concept callable_for =
 /// Holds if Handler can serve a procedure with the given result and arguments: it can be called
 /// with the arguments, or with a remote::context & followed by the arguments, and it returns the
 /// result, or an awaitable of the result. If Result is void, whatever the handler returns is
-/// ignored.
+/// ignored. For a stream<T>, the handler returns a remote::generator of the items.
 template<typename Handler, typename Result, typename... Args>
 concept handler_for = detail::callable_for<Handler, Result, std::decay_t<Args>...>
                       || detail::callable_for<Handler, Result, context &, std::decay_t<Args>...>;
@@ -121,10 +136,15 @@ decltype(auto) call_handler(Handler &handler, [[maybe_unused]] context &ctx, std
     }
 }
 
-/// What the handler returns when it serves a call, with or without the context.
+/// What the handler returns when it serves a call with the tuple of arguments that the call's
+/// params convert to, with or without the context.
+template<typename Result, typename Handler, typename Tuple>
+using handler_result_of = std::remove_cvref_t<decltype(call_handler<Result>(
+        std::declval<Handler &>(), std::declval<context &>(), std::declval<Tuple>()))>;
+
+/// The same, for the procedure's arguments.
 template<typename Handler, typename Result, typename... Args>
-using handler_result_t = std::remove_cvref_t<decltype(call_handler<Result>(
-        std::declval<Handler &>(), std::declval<context &>(), std::declval<std::tuple<std::decay_t<Args>...>>()))>;
+using handler_result_t = handler_result_of<Result, Handler, std::tuple<std::decay_t<Args>...>>;
 
 }   // namespace detail
 
@@ -162,6 +182,66 @@ boost::asio::awaitable<msgpack::sbuffer> invoke(Handler *handler, context *ctx, 
     co_return packed;
 }
 
+/// For a call of a stream procedure: waits until the caller has room for another item, and takes
+/// that room. Throws boost::system::system_error with boost::asio::error::operation_aborted once
+/// the call is cancelled. Defined with the session.
+boost::asio::awaitable<void> wait_for_credit(context *ctx);
+
+/// For a call of a stream procedure: sends an item, serialized.
+void send_item(context *ctx, msgpack::sbuffer item);
+
+template<typename T, typename U>
+msgpack::sbuffer pack_item(const U &item) {
+    msgpack::sbuffer packed;
+    if constexpr (std::is_same_v<U, T>) {
+        msgpack::pack(packed, item);
+    } else {
+        const T value = item;
+        msgpack::pack(packed, value);
+    }
+    return packed;
+}
+
+// The result of a call of a stream procedure, which ends the stream.
+inline msgpack::sbuffer end_of_stream() {
+    msgpack::sbuffer packed;
+    msgpack::pack(packed, msgpack::type::nil_t{});
+    return packed;
+}
+
+// Sends each item that the generator yields, as soon as the caller has room for it. The
+// generator produces an item before the stream waits for room, so that the stream ends, or
+// fails, as soon as it can.
+template<typename T, typename U>
+boost::asio::awaitable<msgpack::sbuffer> send_items(context *ctx, generator<U> items) {
+    for (;;) {
+        std::optional<U> item = items.next();
+        if (!item) {
+            break;
+        }
+        msgpack::sbuffer packed = pack_item<T>(*item);
+        co_await wait_for_credit(ctx);
+        send_item(ctx, std::move(packed));
+    }
+    co_return end_of_stream();
+}
+
+// Like invoke(), for a stream procedure. A notification has nobody to send the items to, so
+// the handler does not run.
+template<typename T, typename Handler, typename Tuple>
+boost::asio::awaitable<msgpack::sbuffer> invoke_stream(Handler *handler, context *ctx, Tuple arguments) {
+    using handler_result = handler_result_of<stream<T>, Handler, Tuple>;
+    if (ctx->is_notification()) {
+        co_return msgpack::sbuffer{};
+    }
+    // The generator may refer to the arguments, which live in this frame until it is done.
+    if constexpr (is_awaitable<handler_result>::value) {
+        co_return co_await send_items<T>(ctx, co_await call_handler<stream<T>>(*handler, *ctx, std::move(arguments)));
+    } else {
+        co_return co_await send_items<T>(ctx, call_handler<stream<T>>(*handler, *ctx, std::move(arguments)));
+    }
+}
+
 // Like invoke(), for a synchronous handler that runs on another executor. co_spawn hands
 // invoke() to that executor, and when it is done, resumes this coroutine on its own executor, the
 // strand, with the result or the exception. The call's cancellation slot is not passed on: a
@@ -175,6 +255,44 @@ boost::asio::awaitable<msgpack::sbuffer> invoke_on(boost::asio::any_io_executor 
             boost::asio::bind_cancellation_slot(boost::asio::cancellation_slot{}, boost::asio::use_awaitable));
 }
 
+// Calls the handler on the executor that runs this coroutine. The arguments stay where they
+// are, since the generator that the handler returns may refer to them.
+template<typename Result, typename Handler, typename Tuple>
+boost::asio::awaitable<handler_result_of<Result, Handler, Tuple>> call_here(Handler *handler, context *ctx,
+                                                                           Tuple *arguments) {
+    co_return call_handler<Result>(*handler, *ctx, std::move(*arguments));
+}
+
+template<typename U>
+boost::asio::awaitable<std::optional<U>> next_here(generator<U> *items) {
+    co_return items->next();
+}
+
+// Like invoke_stream(), for a synchronous handler that runs on another executor: the handler
+// and the steps of its generator run there, while the stream waits for room and sends the
+// items on the strand. The generator is destroyed on the strand, when this coroutine ends.
+template<typename T, typename Handler, typename Tuple>
+boost::asio::awaitable<msgpack::sbuffer> invoke_stream_on(boost::asio::any_io_executor executor, Handler *handler,
+                                                          context *ctx, Tuple arguments) {
+    if (ctx->is_notification()) {
+        co_return msgpack::sbuffer{};
+    }
+    // As in invoke_on(), without the call's cancellation slot.
+    const auto there =
+            boost::asio::bind_cancellation_slot(boost::asio::cancellation_slot{}, boost::asio::use_awaitable);
+    auto items = co_await boost::asio::co_spawn(executor, call_here<stream<T>>(handler, ctx, &arguments), there);
+    for (;;) {
+        auto item = co_await boost::asio::co_spawn(executor, next_here(&items), there);
+        if (!item) {
+            break;
+        }
+        msgpack::sbuffer packed = pack_item<T>(*item);
+        co_await wait_for_credit(ctx);
+        send_item(ctx, std::move(packed));
+    }
+    co_return end_of_stream();
+}
+
 /// Wraps the handler of a procedure with the given result and arguments for a handler_table.
 template<typename Result, typename... Args, typename Handler>
 procedure_handler make_handler(Handler handler) {
@@ -182,7 +300,12 @@ procedure_handler make_handler(Handler handler) {
     return [handler = std::move(handler)](context &ctx, const msgpack::object &params) mutable {
         // Arguments are converted eagerly so that conversion errors are reported as
         // invalid_arguments before the handler runs.
-        return invoke<Result>(&handler, &ctx, convert_arguments<arguments>(params));
+        if constexpr (is_stream<Result>::value) {
+            return invoke_stream<typename stream_value<Result>::type>(&handler, &ctx,
+                                                                      convert_arguments<arguments>(params));
+        } else {
+            return invoke<Result>(&handler, &ctx, convert_arguments<arguments>(params));
+        }
     };
 }
 
@@ -193,7 +316,12 @@ procedure_handler make_handler_on(boost::asio::any_io_executor executor, Handler
     using arguments = std::tuple<std::decay_t<Args>...>;
     return [executor = std::move(executor), handler = std::move(handler)](context &ctx,
                                                                           const msgpack::object &params) mutable {
-        return invoke_on<Result>(executor, &handler, &ctx, convert_arguments<arguments>(params));
+        if constexpr (is_stream<Result>::value) {
+            return invoke_stream_on<typename stream_value<Result>::type>(executor, &handler, &ctx,
+                                                                         convert_arguments<arguments>(params));
+        } else {
+            return invoke_on<Result>(executor, &handler, &ctx, convert_arguments<arguments>(params));
+        }
     };
 }
 

@@ -24,8 +24,12 @@ bool is_array(const msgpack::object &obj) {
     return obj.type == msgpack::type::ARRAY;
 }
 
+bool is_uint32(const msgpack::object &obj) {
+    return is_unsigned_integer(obj) && obj.via.u64 <= UINT32_MAX;
+}
+
 std::uint32_t parse_msgid(const msgpack::object &obj) {
-    if (!is_unsigned_integer(obj) || obj.via.u64 > UINT32_MAX) {
+    if (!is_uint32(obj)) {
         throw_protocol_error("invalid message id");
     }
     return static_cast<std::uint32_t>(obj.via.u64);
@@ -88,17 +92,50 @@ msgpack::sbuffer pack_request_header(std::uint32_t msgid, std::string_view metho
 }
 
 std::optional<std::uint32_t> parse_cancel(const msgpack::object &params) {
-    if (!is_array(params) || params.via.array.size != 1 || !is_unsigned_integer(params.via.array.ptr[0])
-        || params.via.array.ptr[0].via.u64 > UINT32_MAX) {
+    if (!is_array(params) || params.via.array.size != 1 || !is_uint32(params.via.array.ptr[0])) {
         return std::nullopt;
     }
     return static_cast<std::uint32_t>(params.via.array.ptr[0].via.u64);
+}
+
+std::optional<credit_params> parse_credit(const msgpack::object &params) {
+    if (!is_array(params) || params.via.array.size != 2 || !is_uint32(params.via.array.ptr[0])
+        || !is_uint32(params.via.array.ptr[1])) {
+        return std::nullopt;
+    }
+    return credit_params{.msgid = static_cast<std::uint32_t>(params.via.array.ptr[0].via.u64),
+                         .count = static_cast<std::uint32_t>(params.via.array.ptr[1].via.u64)};
+}
+
+std::optional<item_params> parse_item(const msgpack::object &params) {
+    if (!is_array(params) || params.via.array.size != 2 || !is_uint32(params.via.array.ptr[0])) {
+        return std::nullopt;
+    }
+    return item_params{.msgid = static_cast<std::uint32_t>(params.via.array.ptr[0].via.u64),
+                       .value = params.via.array.ptr[1]};
 }
 
 msgpack::sbuffer pack_cancel(std::uint32_t msgid) {
     msgpack::sbuffer buffer = pack_notification_header(cancel_method);
     msgpack::packer<msgpack::sbuffer> packer{buffer};
     packer.pack_array(1);
+    packer.pack(msgid);
+    return buffer;
+}
+
+msgpack::sbuffer pack_credit(std::uint32_t msgid, std::uint32_t count) {
+    msgpack::sbuffer buffer = pack_notification_header(credit_method);
+    msgpack::packer<msgpack::sbuffer> packer{buffer};
+    packer.pack_array(2);
+    packer.pack(msgid);
+    packer.pack(count);
+    return buffer;
+}
+
+msgpack::sbuffer pack_item_header(std::uint32_t msgid) {
+    msgpack::sbuffer buffer = pack_notification_header(item_method);
+    msgpack::packer<msgpack::sbuffer> packer{buffer};
+    packer.pack_array(2);
     packer.pack(msgid);
     return buffer;
 }

@@ -59,11 +59,11 @@ public:
 private:
     friend struct detail::incoming_call;
 
-    explicit context(const detail::incoming_call &call) noexcept
+    explicit context(detail::incoming_call &call) noexcept
             : call_{&call} {
     }
 
-    const detail::incoming_call *call_;
+    detail::incoming_call *call_;
 };
 
 }   // namespace remote

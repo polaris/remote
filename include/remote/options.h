@@ -32,8 +32,16 @@ struct options {
     /// reads the responses cannot make this side buffer them. While this side waits for
     /// responses of its own, it reads on, so that handlers which call the other side back cannot
     /// deadlock, and refuses the calls beyond the limit: requests fail with
-    /// `error::overloaded`, and notifications are dropped. Zero is treated as 1.
+    /// `error::overloaded`, and notifications are dropped. A stream counts as a call until its
+    /// end has been written. While a stream waits for the reader to take items, this side reads
+    /// on as well, since only then can it learn that the reader has room again. Zero is treated
+    /// as 1.
     std::size_t max_in_flight = 1024;
+
+    /// The number of items of a stream that this side has room for, when it reads a stream: the
+    /// other side sends that many items ahead of the ones that `stream::async_next()` has
+    /// taken, and then waits until this side takes more. Zero is treated as 1.
+    std::size_t stream_window = 16;
 };
 
 }   // namespace remote

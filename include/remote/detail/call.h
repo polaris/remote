@@ -14,6 +14,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -27,8 +28,27 @@ namespace remote::detail {
 class client_impl;
 class session;
 
-/// A call that this side makes, while it waits for its response. A session refers to it by
-/// address while it is registered.
+/// The point in time that a wait with the given timeout ends. Zero or negative means never.
+/// Timeouts too large to add to the current time also mean never; adding them would overflow
+/// the time_point.
+std::chrono::steady_clock::time_point deadline_after(std::chrono::milliseconds timeout) noexcept;
+
+/// An item of a stream, as it arrived.
+struct stream_item {
+    msgpack::object_handle message;   // owns what value refers to
+    msgpack::object value;
+};
+
+/// The items of a stream that this side reads, as far as the session takes part in them: the
+/// items that arrived and were not taken yet, and the credit for more.
+struct stream_buffer {
+    std::deque<stream_item> items;
+    std::uint32_t outstanding = 0;   // the items the other side may still send
+    std::uint32_t consumed = 0;      // the items taken since credit was last granted
+};
+
+/// A call or a stream that this side makes, while it waits for its response. A session refers
+/// to it by address while it is registered.
 struct pending_call {
     explicit pending_call(const boost::asio::any_io_executor &strand);
 
@@ -42,6 +62,7 @@ struct pending_call {
     msgpack::object_handle response;   // owns the memory that result refers to
     msgpack::object result;
     std::exception_ptr error;
+    stream_buffer *stream = nullptr;   // set for a stream
 };
 
 /// Where a call goes: to the connection that a client has when the call starts, or to the
@@ -51,7 +72,7 @@ using call_target = std::variant<std::shared_ptr<client_impl>, std::weak_ptr<ses
 /// Strand: the connection that a call to the target goes to, or nullptr if there is none.
 std::shared_ptr<session> session_of(const call_target &target);
 
-/// What async_call() starts a call with.
+/// What async_call() starts a call with, and stream_state a stream.
 struct call_request {
     call_target target;
     boost::asio::any_io_executor strand;   // the strand of the target's connections

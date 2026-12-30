@@ -13,7 +13,9 @@
 #include <boost/system/system_error.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <exception>
+#include <limits>
 #include <string>
 #include <utility>
 #include <variant>
@@ -21,21 +23,6 @@
 namespace remote::detail {
 
 namespace {
-
-// The point in time a call times out. Zero or negative means never. Timeouts too large to
-// add to the current time also mean never; adding them would overflow the time_point.
-std::chrono::steady_clock::time_point deadline_after(std::chrono::milliseconds timeout) {
-    using clock = std::chrono::steady_clock;
-    if (timeout <= std::chrono::milliseconds::zero()) {
-        return clock::time_point::max();
-    }
-    const auto now = clock::now();
-    // Compare in milliseconds: converting `timeout` to the clock's nanoseconds could overflow.
-    if (timeout >= std::chrono::duration_cast<std::chrono::milliseconds>(clock::time_point::max() - now)) {
-        return clock::time_point::max();
-    }
-    return now + timeout;
-}
 
 // Wakes the coroutines that wait on a timer used as a signal. It is called while calls are
 // destroyed, so it must not throw: cancelling a timer does not fail, but would report a failure
@@ -82,6 +69,7 @@ session::session(boost::asio::any_io_executor strand, any_stream stream, std::sh
         , handlers_{std::move(handlers)}
         , call_timeout_{opts.call_timeout}
         , max_in_flight_{std::max(opts.max_in_flight, std::size_t{1})}
+        , stream_window_{static_cast<std::uint32_t>(std::clamp<std::size_t>(opts.stream_window, 1, UINT32_MAX))}
         , read_gate_{get_executor(), std::chrono::steady_clock::time_point::max()}
         , drained_{get_executor(), std::chrono::steady_clock::time_point::max()} {
 }
@@ -132,9 +120,18 @@ void session::dispatch(msgpack::object_handle handle) {
         start(std::move(call));
     } else {
         const auto &notif = std::get<notification>(msg);
+        // The notifications of remote's own are handled even at the limit: a cancellation may
+        // free a place, and the calls that streams belong to have their places already.
         if (notif.method == cancel_method) {
-            // Handled even at the limit: it may free a place.
             on_cancel(notif.params);
+            return;
+        }
+        if (notif.method == credit_method) {
+            on_credit(notif.params);
+            return;
+        }
+        if (notif.method == item_method) {
+            on_item(notif.params, std::move(handle));
             return;
         }
         if (draining_ || in_flight_ >= max_in_flight_) {
@@ -197,7 +194,7 @@ boost::asio::awaitable<void> session::watch_drain(std::shared_ptr<session> self)
 }
 
 bool session::must_pause_reading() const noexcept {
-    return is_open() && in_flight_ >= max_in_flight_ && waiting_calls_ == 0;
+    return is_open() && in_flight_ >= max_in_flight_ && waiting_calls_ == 0 && credit_waiters_ == 0;
 }
 
 void session::wake_reader() noexcept {
@@ -217,6 +214,52 @@ void session::on_cancel(const msgpack::object &params) {
     }
 }
 
+void session::on_credit(const msgpack::object &params) {
+    const auto credit = parse_credit(params);
+    if (!credit) {
+        return;
+    }
+    const auto it = incoming_.find(credit->msgid);
+    if (it == incoming_.end()) {
+        return;   // answered already, or never a stream
+    }
+    incoming_call &call = *it->second;
+    // Saturates: a peer that grants more than it could ever take gains nothing by overflowing.
+    constexpr auto most = std::numeric_limits<std::uint64_t>::max();
+    call.credit = call.credit > most - credit->count ? most : call.credit + credit->count;
+    if (call.credit_signal) {
+        wake(*call.credit_signal);
+    }
+}
+
+void session::on_item(const msgpack::object &params, msgpack::object_handle handle) {
+    const auto item = parse_item(params);
+    if (!item) {
+        return;
+    }
+    const auto it = calls_.find(item->msgid);
+    if (it == calls_.end() || it->second.call == nullptr || it->second.call->stream == nullptr) {
+        return;   // nobody reads it
+    }
+    pending_call &call = *it->second.call;
+    stream_buffer &buffer = *call.stream;
+    if (buffer.outstanding == 0) {
+        // More items than this side has room for: the stream fails, and the other side is told
+        // to stop. The response still comes, and frees the message ID.
+        const std::shared_ptr<void> owner = std::move(it->second.owner);   // released last
+        it->second.call = nullptr;
+        --waiting_calls_;
+        call.error = std::make_exception_ptr(
+                boost::system::system_error{error::protocol_error, "more items than credited"});
+        call.complete();
+        conn_->send({.header = pack_cancel(item->msgid), .payload = {}});
+        return;
+    }
+    --buffer.outstanding;
+    buffer.items.push_back({.message = std::move(handle), .value = item->value});
+    wake(call.signal);   // an async_next() that waits takes it
+}
+
 void session::end_incoming(const incoming_call &call) noexcept {
     if (call.notification) {
         return;   // notifications are not registered
@@ -232,7 +275,9 @@ void session::on_response(const response &resp, msgpack::object_handle handle) {
     if (it == calls_.end()) {
         return;   // a response nobody asked for
     }
-    pending_call *const call_ptr = it->second;
+    pending_call *const call_ptr = it->second.call;
+    // Keeps a stream alive until the stream has seen its end.
+    const std::shared_ptr<void> owner = std::move(it->second.owner);
     // Whether the call still waits or was given up on, its message ID is free again.
     calls_.erase(it);
     if (call_ptr == nullptr) {
@@ -300,7 +345,7 @@ void session::start_call(pending_call &call, std::string_view method, msgpack::s
     call.signal.expires_at(deadline_after(timeout.value_or(call_timeout_)));
     const std::uint32_t msgid = allocate_msgid();
     outgoing_message request{.header = pack_request_header(msgid, method), .payload = std::move(params)};
-    calls_.emplace(msgid, &call);
+    calls_.emplace(msgid, outgoing_call{.call = &call, .owner = nullptr});
     call.msgid = msgid;
     ++waiting_calls_;
     try {
@@ -313,6 +358,50 @@ void session::start_call(pending_call &call, std::string_view method, msgpack::s
     // A reader that paused at the limit of calls in flight must go on: only it can deliver the
     // response.
     wake_reader();
+}
+
+void session::start_stream(pending_call &call, std::shared_ptr<void> owner, std::string_view method,
+                           msgpack::sbuffer params) {
+    if (!is_open()) {
+        throw boost::system::system_error{error::not_connected};
+    }
+    const std::uint32_t msgid = allocate_msgid();
+    // The initial credit follows the request in the same buffer, so that both go out, or
+    // neither does. Otherwise the request could go out with its message ID freed again.
+    const msgpack::sbuffer credit = pack_credit(msgid, stream_window_);
+    params.write(credit.data(), credit.size());
+    outgoing_message request{.header = pack_request_header(msgid, method), .payload = std::move(params)};
+    calls_.emplace(msgid, outgoing_call{.call = &call, .owner = std::move(owner)});
+    call.msgid = msgid;
+    call.stream->outstanding = stream_window_;
+    ++waiting_calls_;
+    try {
+        conn_->send(std::move(request));
+    } catch (...) {
+        calls_.erase(msgid);
+        --waiting_calls_;
+        throw;
+    }
+    wake_reader();
+}
+
+void session::grant_credit(pending_call &call) noexcept {
+    stream_buffer &buffer = *call.stream;
+    // In batches, so that the credit does not take a message per item.
+    if (buffer.consumed < std::max<std::uint32_t>(stream_window_ / 2, 1)) {
+        return;
+    }
+    const auto it = calls_.find(call.msgid);
+    if (it == calls_.end() || it->second.call != &call) {
+        return;   // the stream has ended: the other side sends no more items
+    }
+    try {
+        conn_->send({.header = pack_credit(call.msgid, buffer.consumed), .payload = {}});
+    } catch (...) {
+        return;   // out of memory: the next item taken tries again
+    }
+    buffer.outstanding += buffer.consumed;
+    buffer.consumed = 0;
 }
 
 void session::abandon_call(pending_call &call) noexcept {
@@ -329,9 +418,11 @@ void session::abandon_call(pending_call &call) noexcept {
 void session::end_call(const pending_call &call) noexcept {
     // The entry is checked: a call that failed to start may carry another call's message ID.
     const auto it = calls_.find(call.msgid);
-    if (it != calls_.end() && it->second == &call) {
-        // Keeps the entry, so that no allocation can fail here.
-        it->second = nullptr;
+    if (it != calls_.end() && it->second.call == &call) {
+        // Keeps the entry, so that no allocation can fail here. Whoever ends the call holds
+        // the stream it may belong to, so releasing the owner does not destroy it.
+        it->second.call = nullptr;
+        it->second.owner.reset();
         --waiting_calls_;
     }
 }
@@ -347,14 +438,15 @@ void session::close() {
 }
 
 void session::fail_pending_calls(const boost::system::error_code &reason) {
-    // No response arrives anymore, so every message ID is free.
+    // No response arrives anymore, so every message ID is free. The streams stay alive until
+    // `calls` is destroyed, after all of them have seen their end.
     auto calls = std::move(calls_);
     calls_.clear();
     waiting_calls_ = 0;
-    for (const auto &[msgid, call] : calls) {
-        if (call != nullptr) {
-            call->error = std::make_exception_ptr(boost::system::system_error{reason});
-            call->complete();
+    for (const auto &[msgid, entry] : calls) {
+        if (entry.call != nullptr) {
+            entry.call->error = std::make_exception_ptr(boost::system::system_error{reason});
+            entry.call->complete();
         }
     }
 }
@@ -366,6 +458,19 @@ void session::cancel_incoming_calls() {
     }
 }
 
+boost::asio::awaitable<void> session::await_credit(std::shared_ptr<session> self, incoming_call *call) {
+    if (!call->credit_signal) {
+        call->credit_signal.emplace(self->get_executor(), std::chrono::steady_clock::time_point::max());
+    }
+    ++self->credit_waiters_;
+    const boost::scope::scope_exit done{[&self] { --self->credit_waiters_; }};
+    // A reader that paused at the limit of calls in flight must go on: only it can receive the
+    // credit.
+    self->wake_reader();
+    // A cancellation ends the wait, and so does on_credit().
+    co_await call->credit_signal->async_wait(boost::asio::as_tuple(boost::asio::deferred));
+}
+
 std::uint32_t session::allocate_msgid() {
     // A message ID is in use while its call waits for a response, and while the response to a
     // call given up on may still arrive. With 2^32 IDs, the next one is almost always free.
@@ -374,6 +479,33 @@ std::uint32_t session::allocate_msgid() {
         if (!calls_.contains(msgid)) {
             return msgid;
         }
+    }
+}
+
+boost::asio::awaitable<void> wait_for_credit(context *ctx) {
+    incoming_call &call = incoming_call::of(*ctx);
+    for (;;) {
+        // A caller that has given up on the stream takes no more items, even if it had room
+        // for them.
+        if (call.cancelled) {
+            throw boost::system::system_error{boost::asio::error::operation_aborted};
+        }
+        if (call.credit > 0) {
+            break;
+        }
+        std::shared_ptr<session> owner = call.owner.lock();
+        if (!owner) {
+            throw boost::system::system_error{boost::asio::error::operation_aborted};
+        }
+        co_await session::await_credit(std::move(owner), &call);
+    }
+    --call.credit;
+}
+
+void send_item(context *ctx, msgpack::sbuffer item) {
+    const incoming_call &call = incoming_call::of(*ctx);
+    if (const auto owner = call.owner.lock()) {
+        owner->notify({.header = pack_item_header(call.msgid), .payload = std::move(item)});
     }
 }
 

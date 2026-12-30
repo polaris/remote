@@ -42,7 +42,30 @@ struct fixed_string {
 template<typename T>
 struct is_msgpack_adapted : std::false_type {};
 
+/// The result of a procedure that sends its results as a stream of items, which the caller
+/// reads one at a time while the procedure produces them:
+///
+///     inline constexpr remote::procedure<"count", remote::stream<int>(int)> count;
+///
+/// Defined in stream.h.
+template<typename T>
+class stream;
+
 namespace detail {
+
+template<typename T>
+struct is_stream : std::false_type {};
+
+template<typename T>
+struct is_stream<stream<T>> : std::true_type {};
+
+template<typename T>
+struct stream_value {};
+
+template<typename T>
+struct stream_value<stream<T>> {
+    using type = T;
+};
 
 template<typename T>
 concept has_msgpack_members = requires(const T &cvalue, T &value, msgpack::packer<msgpack::sbuffer> &packer,
@@ -108,10 +131,17 @@ concept msgpack_serializable =
         && (!std::is_aggregate_v<T> || detail::is_std_array<T>::value || detail::has_msgpack_members<T>
             || std::same_as<T, msgpack::type::nil_t> || is_msgpack_adapted<T>::value);
 
-/// Holds for types that can be the result of a procedure: void, or a serializable type that
-/// owns its data.
+/// Holds for types that a procedure can return, and a stream can carry: serializable types
+/// that own their data. Streams are ruled out first: checking whether a stream is serializable
+/// would instantiate it, and with it the static_assert on its items.
 template<typename T>
-concept procedure_result = std::is_void_v<T> || (msgpack_serializable<T> && !detail::is_view<T>::value);
+concept owning_value = !detail::is_stream<T>::value && msgpack_serializable<T> && !detail::is_view<T>::value;
+
+/// Holds for types that can be the result of a procedure: void, a serializable type that owns
+/// its data, or a stream of such a type.
+template<typename T>
+concept procedure_result = std::is_void_v<T> || owning_value<T>
+                           || (detail::is_stream<T>::value && owning_value<typename detail::stream_value<T>::type>);
 
 /// A call of a procedure with its arguments bound and serialized, ready to be sent by a client.
 template<typename Result>
@@ -186,8 +216,11 @@ class procedure<Name, Result(Args...)> {
     // For a class template, a static_assert with a concept gives the clearest message: the
     // compiler names the type and the requirement it fails.
     static_assert(procedure_result<Result>,
-                  "the result must be void, or a type msgpack can serialize that owns its data");
-    static_assert((msgpack_serializable<std::remove_cvref_t<Args>> && ...),
+                  "the result must be void, a type msgpack can serialize that owns its data, or a stream "
+                  "of such a type");
+    static_assert(((!detail::is_stream<std::remove_cvref_t<Args>>::value
+                    && msgpack_serializable<std::remove_cvref_t<Args>>)
+                   && ...),
                   "every argument must be of a type msgpack can serialize");
 
 public:

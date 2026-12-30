@@ -1,5 +1,8 @@
+#include <remote/client.h>
+#include <remote/generator.h>
 #include <remote/procedure.h>
 #include <remote/server.h>
+#include <remote/stream.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -10,6 +13,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 // Most of what this file tests happens at compile time. A requires-expression turns a call that
@@ -29,6 +34,7 @@ struct with_define {
 inline constexpr remote::procedure<"add", int(int, int)> add;
 inline constexpr remote::procedure<"echo", std::string(const std::string &)> echo;
 inline constexpr remote::procedure<"get", std::optional<std::string>(std::string)> get;
+inline constexpr remote::procedure<"count", remote::stream<int>(int)> count;
 
 template<typename Procedure, typename... Ts>
 concept callable_with = requires(const Procedure &proc, Ts &&... args) { proc(std::forward<Ts>(args)...); };
@@ -36,6 +42,11 @@ concept callable_with = requires(const Procedure &proc, Ts &&... args) { proc(st
 template<typename Procedure, typename Handler>
 concept registrable = requires(remote::server &server, const Procedure &proc, Handler handler) {
     server.add_procedure(proc, std::move(handler));
+};
+
+template<typename Result>
+concept openable = requires(remote::client &client, remote::invocation<Result> call) {
+    client.open(std::move(call));
 };
 
 }   // namespace
@@ -96,6 +107,34 @@ static_assert(remote::synchronous_handler_for<void (*)(), void>);
 static_assert(!remote::synchronous_handler_for<boost::asio::awaitable<int> (*)(int, int), int, int, int>);
 static_assert(!remote::synchronous_handler_for<boost::asio::awaitable<int> (*)(remote::context &, int), int, int>);
 static_assert(!remote::synchronous_handler_for<std::string (*)(int, int), int, int, int>);
+
+// A stream carries values that a procedure could return.
+static_assert(remote::procedure_result<remote::stream<int>>);
+static_assert(remote::procedure_result<remote::stream<std::vector<with_define>>>);
+static_assert(!remote::procedure_result<remote::stream<std::string_view>>);
+static_assert(!remote::procedure_result<remote::stream<remote::stream<int>>>);
+static_assert(!remote::procedure_result<remote::stream<void>>);
+static_assert(callable_with<decltype(count), int>);
+static_assert(std::is_same_v<decltype(count(3)), remote::invocation<remote::stream<int>>>);
+
+// The handler of a stream returns a generator of its items, or an awaitable of one.
+static_assert(remote::handler_for<remote::generator<int> (*)(int), remote::stream<int>, int>);
+static_assert(remote::handler_for<remote::generator<short> (*)(int), remote::stream<int>, int>);  // the items convert
+static_assert(remote::handler_for<boost::asio::awaitable<remote::generator<int>> (*)(int), remote::stream<int>, int>);
+static_assert(remote::handler_for<remote::generator<int> (*)(remote::context &, int), remote::stream<int>, int>);
+static_assert(!remote::handler_for<remote::generator<std::string> (*)(int), remote::stream<int>, int>);  // they do not
+static_assert(!remote::handler_for<std::vector<int> (*)(int), remote::stream<int>, int>);
+static_assert(!remote::handler_for<int (*)(int), remote::stream<int>, int>);
+static_assert(!remote::handler_for<remote::generator<int> (*)(int), std::vector<int>, int>);
+static_assert(registrable<decltype(count), remote::generator<int> (*)(int)>);
+static_assert(remote::synchronous_handler_for<remote::generator<int> (*)(int), remote::stream<int>, int>);
+static_assert(
+        !remote::synchronous_handler_for<boost::asio::awaitable<remote::generator<int>> (*)(int), remote::stream<int>, int>);
+
+// Only streams are opened.
+static_assert(openable<remote::stream<int>>);
+static_assert(!openable<int>);
+static_assert(!openable<void>);
 
 // A service rejects duplicate names.
 using example_service = remote::service<add, echo, get>;

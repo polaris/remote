@@ -4,6 +4,7 @@
 #include "error.h"
 #include "options.h"
 #include "procedure.h"
+#include "stream.h"
 #include "transport.h"
 #include "detail/any_stream.h"
 #include "detail/call.h"
@@ -174,6 +175,16 @@ public:
     template<typename Result>
     Result call(invocation<Result> call);
 
+    /// Calls a stream procedure, and returns the stream of its items:
+    ///
+    ///     remote::stream<int> numbers = client.open(api::count(3));
+    ///
+    /// The request goes out on the client's strand: right away if this thread runs it, and in
+    /// any case before what this thread sends afterwards. A failure to send it, such as
+    /// error::not_connected, is reported by the stream's first async_next().
+    template<typename T>
+    stream<T> open(invocation<stream<T>> call);
+
     /// Sends a notification: a call that has no response. Errors are not reported.
     template<typename Result>
     void notify(invocation<Result> call);
@@ -229,6 +240,7 @@ void client::attach(Stream stream) {
 // NOLINTBEGIN(clang-analyzer-unix.Malloc)
 template<typename Result, typename Token>
 auto client::async_call(invocation<Result> call, Token &&token) {
+    static_assert(!detail::is_stream<Result>::value, "a stream procedure is called with open()");
     const auto timeout = call.timeout();
     // The call starts on the strand, possibly after the invocation, and the string its method
     // name refers to, are gone: the name is copied. The arguments are moved as they were
@@ -248,8 +260,21 @@ Result client::call(invocation<Result> call) {
     return async_call(std::move(call), boost::asio::use_future).get();
 }
 
+template<typename T>
+stream<T> client::open(invocation<stream<T>> call) {
+    const auto timeout = call.timeout();
+    // Copied for the same reason as in async_call().
+    std::string method{call.method()};
+    return stream<T>{detail::stream_state::open({.target = impl_,
+                                                 .strand = impl_->strand(),
+                                                 .method = std::move(method),
+                                                 .params = std::move(call).params(),
+                                                 .timeout = timeout})};
+}
+
 template<typename Result>
 void client::notify(invocation<Result> call) {
+    static_assert(!detail::is_stream<Result>::value, "a stream procedure cannot be called as a notification");
     impl_->notify(detail::outgoing_message{.header = detail::pack_notification_header(call.method()),
                                            .payload = std::move(call).params()});
 }

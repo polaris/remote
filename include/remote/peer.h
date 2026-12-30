@@ -2,6 +2,7 @@
 #define REMOTE_PEER_H
 
 #include "procedure.h"
+#include "stream.h"
 #include "detail/call.h"
 #include "detail/protocol.h"
 
@@ -45,6 +46,10 @@ public:
     template<typename Result, typename Token = boost::asio::default_completion_token_t<executor_type>>
     auto async_call(invocation<Result> call, Token &&token = {}) const;
 
+    /// Calls a stream procedure on the other side, just like client::open.
+    template<typename T>
+    stream<T> open(invocation<stream<T>> call) const;
+
     /// Sends a notification to the other side. Errors are not reported.
     template<typename Result>
     void notify(invocation<Result> call) const;
@@ -72,6 +77,7 @@ private:
 // NOLINTBEGIN(clang-analyzer-unix.Malloc)
 template<typename Result, typename Token>
 auto peer::async_call(invocation<Result> call, Token &&token) const {
+    static_assert(!detail::is_stream<Result>::value, "a stream procedure is called with open()");
     const auto timeout = call.timeout();
     // Copied for the same reason as in client::async_call.
     std::string method{call.method()};
@@ -84,8 +90,20 @@ auto peer::async_call(invocation<Result> call, Token &&token) const {
 }
 // NOLINTEND(clang-analyzer-unix.Malloc)
 
+template<typename T>
+stream<T> peer::open(invocation<stream<T>> call) const {
+    const auto timeout = call.timeout();
+    std::string method{call.method()};
+    return stream<T>{detail::stream_state::open({.target = session_,
+                                                 .strand = strand_,
+                                                 .method = std::move(method),
+                                                 .params = std::move(call).params(),
+                                                 .timeout = timeout})};
+}
+
 template<typename Result>
 void peer::notify(invocation<Result> call) const {
+    static_assert(!detail::is_stream<Result>::value, "a stream procedure cannot be called as a notification");
     send_notification({.header = detail::pack_notification_header(call.method()),
                        .payload = std::move(call).params()});
 }

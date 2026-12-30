@@ -49,6 +49,9 @@ struct incoming_call {
     /// boost::asio::error::operation_aborted, and so does the next one it starts. Strand only.
     void cancel();
 
+    /// The call that a context belongs to.
+    static incoming_call &of(remote::context &ctx) noexcept { return *ctx.call_; }
+
     const std::weak_ptr<session> owner;
     const boost::asio::any_io_executor strand;
     const msgpack::object_handle message;   // owns what method and params refer to
@@ -66,6 +69,11 @@ struct incoming_call {
     // request hands it to its response, so that the place stays taken until the response has
     // been written, while the memory of the request is freed once the handler is done.
     std::shared_ptr<void> place;
+
+    // For a stream: the items that the caller has room for, and a timer, used as a signal, that
+    // on_credit() cancels. The timer is created when the stream first waits for room.
+    std::uint64_t credit = 0;
+    std::optional<boost::asio::steady_timer> credit_signal;
 };
 
 /// One connection, seen the same way from both of its ends: this side sends calls and receives
@@ -97,7 +105,19 @@ public:
     void start_call(pending_call &call, std::string_view method, msgpack::sbuffer params,
                     std::optional<std::chrono::milliseconds> timeout);
 
-    /// Gives up on a call whose response has not arrived: unregisters it, and sends
+    /// Starts a stream: registers it like a call, and sends the request with credit for as many
+    /// items as the stream_window of the options right behind it. While the stream is
+    /// registered, the items that arrive go to the stream_buffer of the call, and the session
+    /// keeps `owner` alive. The response ends the stream. Throws error::not_connected if the
+    /// connection is closed.
+    void start_stream(pending_call &call, std::shared_ptr<void> owner, std::string_view method,
+                      msgpack::sbuffer params);
+
+    /// Grants the other side credit for the items of a stream that this side has taken, once
+    /// they make up half the stream window, and while the stream is registered.
+    void grant_credit(pending_call &call) noexcept;
+
+    /// Gives up on a call or a stream whose response has not arrived: unregisters it, and sends
     /// remote.cancel, so that the other side cancels its handler.
     void abandon_call(pending_call &call) noexcept;
 
@@ -108,6 +128,14 @@ public:
 
     /// Sends a notification, packed with pack_notification_header().
     void notify(outgoing_message notification);
+
+    /// The call_timeout of the options.
+    std::chrono::milliseconds call_timeout() const noexcept { return call_timeout_; }
+
+    /// Waits until the caller of a stream that this side serves grants credit for more items,
+    /// or until the call is cancelled. Meanwhile, the reader does not pause, since only it can
+    /// receive the credit.
+    static boost::asio::awaitable<void> await_credit(std::shared_ptr<session> self, incoming_call *call);
 
     /// Closes the connection. run() then fails the calls that still wait.
     void close();
@@ -140,8 +168,8 @@ private:
     static boost::asio::awaitable<void> watch_drain(std::shared_ptr<session> self);
 
     /// Backpressure: the reader stops while max_in_flight calls from the other side are in
-    /// flight, unless this side waits for responses of its own, which only the reader can
-    /// deliver.
+    /// flight, unless this side waits for responses of its own, or for credit for a stream it
+    /// serves, which only the reader can deliver.
     bool must_pause_reading() const noexcept;
 
     /// Lets the reader reconsider whether to pause. Nothing happens if it does not wait.
@@ -158,6 +186,12 @@ private:
     /// Handles remote.cancel: cancels the handler of the request with the msgid in params.
     void on_cancel(const msgpack::object &params);
 
+    /// Handles remote.credit: lets a stream that this side serves send more items.
+    void on_credit(const msgpack::object &params);
+
+    /// Handles remote.item: adds an item to the buffer of a stream that this side reads.
+    void on_item(const msgpack::object &params, msgpack::object_handle handle);
+
     void end_incoming(const incoming_call &call) noexcept;
 
     void fail_pending_calls(const boost::system::error_code &reason);
@@ -170,11 +204,18 @@ private:
     const std::shared_ptr<const handler_table> handlers_;
     const std::chrono::milliseconds call_timeout_;
     const std::size_t max_in_flight_;
+    const std::uint32_t stream_window_;
 
-    // The message IDs in use: of the calls this side made that wait for a response, and, mapped
-    // to nullptr, of calls given up on whose responses are still to come.
-    std::unordered_map<std::uint32_t, pending_call *> calls_;
-    std::size_t waiting_calls_ = 0;   // the entries of calls_ that are not nullptr
+    // A call or stream that this side made, by message ID.
+    struct outgoing_call {
+        pending_call *call;            // nullptr once given up on
+        std::shared_ptr<void> owner;   // for a stream: keeps the stream alive while registered
+    };
+
+    // The message IDs in use: of the calls this side made that wait for a response, and, with
+    // call nullptr, of calls given up on whose responses are still to come.
+    std::unordered_map<std::uint32_t, outgoing_call> calls_;
+    std::size_t waiting_calls_ = 0;   // the entries of calls_ whose call is not nullptr
     std::uint32_t next_msgid_ = 0;
 
     // The requests from the other side whose handlers run, by msgid. A request that reuses the
@@ -183,6 +224,9 @@ private:
 
     // The calls from the other side that this side is not done with yet.
     std::size_t in_flight_ = 0;
+
+    // The streams that this side serves and that wait for credit.
+    std::size_t credit_waiters_ = 0;
 
     // The reader waits on it while it pauses; wake_reader() cancels the wait.
     boost::asio::steady_timer read_gate_;

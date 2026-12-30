@@ -24,6 +24,7 @@ int sum = co_await client.async_call(add(1, 2));
 - **Asio-native API.** Every asynchronous operation takes a completion token, so you can use `co_await`, futures, or callbacks. The API supports per-operation cancellation, including timeouts with `||`. Calls complete on the executor and allocate with the allocator associated with their completion handler.
 - **Cancellation over the wire.** A call that is cancelled or times out cancels its handler on the other side.
 - **Asynchronous handlers.** A handler can return `boost::asio::awaitable<T>` and wait on I/O itself. Requests on one connection run concurrently, and their responses go out as each handler finishes. A synchronous handler that blocks can run on a thread pool instead of the connection's strand.
+- **Streaming results.** A procedure can return `remote::stream<T>`. Its handler yields the items with `co_yield`, and the caller reads them as they arrive. The reader sets the pace, so a fast producer cannot flood a slow reader.
 - **Pipelining.** Many calls can be in flight on one connection at the same time.
 - **Calls in both directions.** A client can serve procedures as well, and a handler can call the other side of its connection, for example to notify subscribers.
 - **Any byte stream.** TCP out of the box; Unix domain sockets, TLS streams and in-memory pipes through `server::serve` and `client::attach`.
@@ -203,7 +204,36 @@ for (const remote::peer &subscriber : subscribers) {
 }
 ```
 
-A peer has `async_call` and `notify`, like the client. It does not keep its connection alive: once the connection is closed, calls through the peer fail with `remote::error::not_connected`. A handler that calls the other side must await the result with `co_await` instead of blocking on it, because the response arrives on the strand that runs the handler.
+A peer has `async_call`, `open` and `notify`, like the client. It does not keep its connection alive: once the connection is closed, calls through the peer fail with `remote::error::not_connected`. A handler that calls the other side must await the result with `co_await` instead of blocking on it, because the response arrives on the strand that runs the handler.
+
+### Streams
+
+A procedure that returns `remote::stream<T>` produces a sequence of items instead of one result. Its handler returns a `remote::generator<T>`, a coroutine that yields the items with `co_yield`. The caller opens the stream with `open` and reads the items with `async_next`, which completes without an item once the stream has ended:
+
+```cpp
+inline constexpr remote::procedure<"count", remote::stream<int>(int)> count;
+
+server.add_procedure(count, [](int n) -> remote::generator<int> {
+    for (int i = 0; i < n; ++i) {
+        co_yield i;
+    }
+});
+
+// The client, in a coroutine:
+remote::stream<int> numbers = client.open(count(3));
+while (std::optional<int> n = co_await numbers.async_next()) {
+    std::cout << *n << '\n';
+}
+```
+
+The reader sets the pace. The other side sends up to `remote::options::stream_window` items ahead of those that `async_next` has taken, 16 by default, and then waits until the reader takes more. The generator runs only when an item is due, at most one item ahead of that. So a fast producer cannot flood a slow reader, and neither side buffers more than the window.
+
+- **Failures.** An exception that the generator throws fails the stream with `procedure_failed`, once the reader has taken the items before it. Errors such as `unknown_procedure`, or `not_connected` for a client without a connection, are reported by the first `async_next`. An item that does not convert to `T` fails its `async_next` with `invalid_result`; the stream goes on.
+- **Giving up.** Closing or destroying a stream that has not ended cancels it on the other side, which destroys the generator where it waits, and with it the generator's local variables. A cancelled `async_next` only ends that wait, and the stream goes on. It supports terminal, partial and total cancellation, since it takes no item when cancelled.
+- **Timeouts.** The `call_timeout`, or the timeout of the invocation, bounds each wait for an item, not the whole stream. When it expires, the stream is given up and fails with `timed_out`.
+- **Handlers.** A generator cannot `co_await`. A handler that must wait before it can produce the items returns `boost::asio::awaitable<remote::generator<T>>` instead. A handler registered with an executor runs there, and so does each step of its generator. The generator may refer to the handler's arguments, which live until it is done.
+
+Only one `async_next` may wait on a stream at a time; another one fails with `boost::asio::error::already_started`. `next()` blocks instead, like `call`. A peer opens streams as the client does. `async_call`, `call` and `notify` reject stream procedures at compile time, and a notification of a stream procedure does not run its handler.
 
 ### Stopping a server
 
@@ -261,10 +291,10 @@ Failures are thrown as `boost::system::system_error`. The error code tells you w
 | `remote::error::unknown_procedure` | The other side has no handler for the procedure. |
 | `remote::error::invalid_arguments` | The arguments don't match the handler's signature. |
 | `remote::error::procedure_failed` | The handler threw. `what()` contains its message. |
-| `remote::error::invalid_result` | The result doesn't convert to the declared result type. |
-| `remote::error::protocol_error` | The peer sent something that isn't msgpack-rpc. |
+| `remote::error::invalid_result` | The result, or an item of a stream, doesn't convert to the declared type. |
+| `remote::error::protocol_error` | The peer sent something that isn't msgpack-rpc, or more items of a stream than the reader had room for. |
 | `remote::error::message_too_large` | A response exceeded one of the client's [message limits](#message-limits). A request that exceeds the server's limits closes the connection instead. |
-| `remote::error::timed_out` | No response within `remote::options::call_timeout`. The server may still have run the call. |
+| `remote::error::timed_out` | No response, or no item of a stream, within `remote::options::call_timeout`. The server may still have run the call. |
 | `remote::error::msgid_in_use` | No longer reported: calls skip message IDs that are still in use. |
 | `remote::error::overloaded` | The other side was handling `max_in_flight` calls and refused this one without running it. See [Backpressure](#backpressure). |
 | `remote::error::shutting_down` | The server is stopping gracefully and refused this call without running it. See [Stopping a server](#stopping-a-server). |
@@ -296,6 +326,8 @@ There is one exception. While this side waits for responses to calls of its own,
 - A request fails right away with `remote::error::overloaded`. It was not executed, so it can be sent again even if the procedure is not idempotent: the error belongs to `remote::condition::retryable` and `remote::condition::not_executed`.
 - A notification is dropped, since there is no response to refuse it with.
 
+A stream counts as one call until its end has been written. While its generator waits for the reader to take items, the connection reads on as well, since only then can it learn that the reader has room again.
+
 Refusing these calls instead of queueing them bounds the memory that calls take, and keeps calls in both directions free of deadlocks: a handler on the other side that calls back into this side at its limit fails, rather than waiting for a place that its own caller holds.
 
 The refusals are small, but they are buffered like any other message. A peer that never answers this side's call, and never reads, could keep this side refusing and buffering. When you call peers you do not trust, set a `call_timeout`: once this side gives up waiting, it stops reading at the limit again.
@@ -315,8 +347,12 @@ On failure, the server sends `[code, message]` as the error object, where `code`
 Method names that start with `remote.` are reserved for extensions, which are notifications, so that other implementations can ignore them:
 
 ```
-remote.cancel  [msgid]   the caller no longer waits for the response to msgid
+remote.cancel  [msgid]          the caller no longer waits for the response to msgid
+remote.credit  [msgid, count]   the reader of stream msgid has room for count more items
+remote.item    [msgid, value]   the next item of stream msgid
 ```
+
+A stream is a request whose response ends it. The caller sends `remote.credit` with the window right after the request, and more as it takes items, in batches of at least half the window. The other side sends at most as many `remote.item` notifications as it has been granted, then the response: nil as its result when the stream is complete, or an error. Items beyond the credit fail the stream with `protocol_error`, and the reader cancels it.
 
 ## Building
 
@@ -409,6 +445,7 @@ target_link_libraries(app PRIVATE remote::remote)
 - **Graceful stop with the same parts.** A session that drains refuses every call, as if none found a place. A coroutine waits on another timer used as a signal until the last call in flight frees its place; since a place is freed only once the response has been written, every response is out by then. The connection then stops taking messages, writes what it has queued, and closes. `server::async_stop` is a coroutine spawned with the caller's completion token, so it supports every token, and cancellation through the token's cancellation slot.
 - **Coroutines for the loops.** The accept loop, the read loop of each connection and each call from the other side are coroutines.
 - **Calls as composed operations.** `async_call` is an operation composed with `async_compose` rather than a coroutine, so that it respects what its completion handler is associated with. Its state is allocated with the handler's associated allocator, and freed before the handler is called. The call starts on the connection's strand and waits there on a timer, which the reader cancels when the response arrives; it completes on the handler's associated executor, or the strand for a handler that has none. The operation itself runs only on that executor, since running it clears its cancellation slot, where a cancellation may arrive meanwhile; on the strand, it is carried along by handlers whose associated executor is the strand. A cancellation is forwarded to the strand, and the state is freed only once every forwarded cancellation has run there. While it waits, a call keeps the handler's executor busy. It starts right away when the caller runs on the strand already, so that a call that a handler makes goes out before what the handler sends after it.
+- **Streams with credit.** A stream is registered with the session under its message ID, like a call, and the session holds the stream's state while it is registered, so that the reader can append the items as they arrive; the state refers to the session through a `weak_ptr`. `async_next` is composed like `async_call`, from the same steps: it takes the oldest item, or waits on a timer that the reader cancels when an item or the end arrives. Taking items grants credit in batches. On the other side, the coroutine that serves the call asks the generator for an item, waits until there is credit for it, and sends it as a notification. It waits on a timer too, which `remote.credit` cancels, and while it waits, the read loop does not pause at the limit of calls in flight.
 - **Eager serialization.** `add(1, 2)` serializes the arguments immediately, so the arguments never need to outlive an asynchronous call.
 - **Large values stay in the read buffer.** Strings, binaries and extension values of 64 KiB or more refer to the buffer they were read into; smaller ones are copied. A small value therefore never keeps a whole read buffer alive while its request is being handled.
 

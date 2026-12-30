@@ -9,6 +9,19 @@
 
 namespace remote::detail {
 
+std::chrono::steady_clock::time_point deadline_after(std::chrono::milliseconds timeout) noexcept {
+    using clock = std::chrono::steady_clock;
+    if (timeout <= std::chrono::milliseconds::zero()) {
+        return clock::time_point::max();
+    }
+    const auto now = clock::now();
+    // Compare in milliseconds: converting `timeout` to the clock's nanoseconds could overflow.
+    if (timeout >= std::chrono::duration_cast<std::chrono::milliseconds>(clock::time_point::max() - now)) {
+        return clock::time_point::max();
+    }
+    return now + timeout;
+}
+
 std::shared_ptr<session> session_of(const call_target &target) {
     if (const auto *client = std::get_if<std::shared_ptr<client_impl>>(&target)) {
         return (*client)->current_session();

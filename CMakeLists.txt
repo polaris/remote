@@ -60,7 +60,8 @@ add_library(remote
         src/pipe.cpp
         src/protocol.cpp
         src/server.cpp
-        src/session.cpp)
+        src/session.cpp
+        src/stream.cpp)
 add_library(remote::remote ALIAS remote)
 target_include_directories(remote PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

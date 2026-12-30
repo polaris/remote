@@ -58,6 +58,21 @@ public:
     /// boost::asio::awaitable of the result for handlers that need to wait for I/O. Exceptions
     /// thrown by the handler are reported to the caller as error::procedure_failed.
     ///
+    /// The handler of a stream procedure, procedure<Name, stream<T>(Args...)>, returns a
+    /// remote::generator of the items, or an awaitable of one:
+    ///
+    ///     server.add_procedure(api::count, [](int n) -> remote::generator<int> {
+    ///         for (int i = 0; i < n; ++i) {
+    ///             co_yield i;
+    ///         }
+    ///     });
+    ///
+    /// The generator runs on the strand, one item ahead of what the caller has room for, and
+    /// may refer to the handler's arguments. An exception that it throws fails the stream, after
+    /// the items before it, as error::procedure_failed. When the caller gives the stream up, the
+    /// generator is destroyed where it last yielded. A notification of a stream procedure does
+    /// not run the handler.
+    ///
     /// Must be called before start(). Throws std::logic_error if the server has been started
     /// or a procedure with the same name is already registered.
     template<fixed_string Name, typename Result, typename... Args, typename Handler>
@@ -71,6 +86,11 @@ public:
     /// even for calls on the same connection, so it must be thread-safe. It cannot be
     /// interrupted, but it can poll context::cancelled(). Since its result goes back to the
     /// strand, destroy a thread_pool after the server and before the server's execution context.
+    ///
+    /// For a stream procedure, the handler and each step of the generator it returns run on the
+    /// executor, possibly on different threads of it, while the items are sent from the strand.
+    /// The generator is destroyed on the strand. So it must not hold anything that belongs to a
+    /// thread, such as a locked std::mutex, across a co_yield.
     ///
     /// Must be called before start(), like the overload without an executor.
     template<fixed_string Name, typename Result, typename... Args, typename Handler>

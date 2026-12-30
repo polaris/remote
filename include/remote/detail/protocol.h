@@ -24,9 +24,15 @@
 //
 // remote extends the protocol with notifications whose methods start with "remote.":
 //
-//   remote.cancel  [msgid]   the caller no longer waits for the response to msgid
+//   remote.cancel  [msgid]          the caller no longer waits for the response to msgid
+//   remote.credit  [msgid, count]   the caller of stream msgid has room for count more items
+//   remote.item    [msgid, value]   an item of stream msgid
 //
-// Other msgpack-rpc implementations ignore them as notifications of unknown procedures.
+// A stream is a request that is answered with items before its response, which ends it. The
+// side that serves it sends an item only while the caller has room for it: the caller grants
+// credit for items right after the request, and again as it takes them.
+//
+// Other msgpack-rpc implementations ignore these notifications as calls of unknown procedures.
 
 namespace remote::detail {
 
@@ -77,6 +83,26 @@ inline constexpr std::string_view cancel_method = "remote.cancel";
 /// The msgid of remote.cancel params, or nothing if they are not [msgid].
 std::optional<std::uint32_t> parse_cancel(const msgpack::object &params);
 
+inline constexpr std::string_view credit_method = "remote.credit";
+
+struct credit_params {
+    std::uint32_t msgid = 0;
+    std::uint32_t count = 0;
+};
+
+/// The params of remote.credit, or nothing if they are not [msgid, count].
+std::optional<credit_params> parse_credit(const msgpack::object &params);
+
+inline constexpr std::string_view item_method = "remote.item";
+
+struct item_params {
+    std::uint32_t msgid = 0;
+    msgpack::object value;   // refers to the zone of params
+};
+
+/// The params of remote.item, or nothing if they are not [msgid, value].
+std::optional<item_params> parse_item(const msgpack::object &params);
+
 // Messages are assembled from parts that have already been serialized: msgpack values are
 // self-delimiting, so a serialized value can follow a header as is, in the same buffer or in
 // the next buffer of a gathering write.
@@ -90,6 +116,9 @@ msgpack::sbuffer pack_notification_header(std::string_view method);
 /// [1, msgid, nil, …], to be followed by the serialized result.
 msgpack::sbuffer pack_result_header(std::uint32_t msgid);
 
+/// [2, "remote.item", [msgid, …]], to be followed by the serialized item.
+msgpack::sbuffer pack_item_header(std::uint32_t msgid);
+
 /// Complete messages in one buffer.
 
 msgpack::sbuffer pack_request(std::uint32_t msgid, std::string_view method, const msgpack::sbuffer &params);
@@ -101,6 +130,8 @@ msgpack::sbuffer pack_result(std::uint32_t msgid, const msgpack::sbuffer &result
 msgpack::sbuffer pack_error(std::uint32_t msgid, error code, std::string_view text);
 
 msgpack::sbuffer pack_cancel(std::uint32_t msgid);
+
+msgpack::sbuffer pack_credit(std::uint32_t msgid, std::uint32_t count);
 
 /// Turns the error object of a response into the exception reported to the caller.
 std::exception_ptr make_exception(const msgpack::object &error);
