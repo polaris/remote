@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
 
 project(remote
-        VERSION 0.2.0
+        VERSION 0.3.0
         DESCRIPTION "Typed msgpack-rpc for C++20, built on Boost.Asio coroutines"
         HOMEPAGE_URL "https://github.com/polaris/remote"
         LANGUAGES CXX)
