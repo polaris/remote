@@ -5,7 +5,7 @@
 Typed [msgpack-rpc](https://github.com/msgpack-rpc/msgpack-rpc/blob/master/spec.md) for C++20,
 built on Boost.Asio coroutines.
 
-Declare procedures in a header shared by client and server. Both sides are then checked against the same signature at compile time. No need of an IDL or a code generator.
+Declare procedures in a header shared by client and server. Both sides are then checked against the same signature at compile time. There is no IDL and no code generator.
 
 ```cpp
 // api.h
@@ -100,6 +100,12 @@ Use `call_timeout` when creating the client to give every call a deadline withou
 
 ```cpp
 remote::client client{executor, {.call_timeout = std::chrono::seconds{5}}};
+```
+
+`with_timeout` sets the deadline of a single call. It replaces the client's `call_timeout`, and zero turns the timeout off for that call:
+
+```cpp
+std::string report = co_await client.async_call(build_report("2026").with_timeout(std::chrono::minutes{2}));
 ```
 
 ### Asynchronous handlers
@@ -246,7 +252,7 @@ target_link_libraries(app PRIVATE remote::remote)
 - **One strand per connection.** Each connection, on client and server, runs on its own strand. Its reads, writes and bookkeeping are serialized without locks. Handlers for different server connections can run in parallel if the `io_context` runs on several threads, so handlers that share state must synchronize. `kv_store` in the example shows one way, with a strand.
 - **Write queue.** Outgoing messages are queued, and only one `async_write` per socket is in flight at a time. A message stays queued until its write completes.
 - **Coroutines throughout.** The accept loop, connection read loops and each request are coroutines. A pending call waits on a timer that the response reader cancels, which also gives per-operation cancellation for free.
-- **Eager serialization.** `add(1, 2)` serializes the arguments immediately, so the argument never need to outlive an asynchronous call.
+- **Eager serialization.** `add(1, 2)` serializes the arguments immediately, so the arguments never need to outlive an asynchronous call.
 - **Large values stay in the read buffer.** Strings, binaries and extension values of 64 KiB or more refer to the buffer they were read into; smaller ones are copied. A small value therefore never keeps a whole read buffer alive while its request is being handled.
 
 ## Limitations
