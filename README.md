@@ -9,7 +9,7 @@ Declare procedures in a header shared by client and server. Both sides are then 
 
 ```cpp
 // api.h
-inline constexpr remote::procedure<int(int, int)> add{"add"};
+inline constexpr remote::procedure<"add", int(int, int)> add;
 
 // server
 server.add_procedure(add, [](int a, int b) { return a + b; });
@@ -34,10 +34,10 @@ The [`examples/kv_store`](examples/kv_store) directory has a small key-value sto
 ```cpp
 // kv_api.h - shared by server and client
 namespace kv {
-    inline constexpr remote::procedure<void(std::string, std::string)> put{"kv.put"};
-    inline constexpr remote::procedure<std::optional<std::string>(std::string)> get{"kv.get"};
-    inline constexpr remote::procedure<bool(std::string)> erase{"kv.erase"};
-    inline constexpr remote::procedure<std::vector<std::string>()> keys{"kv.keys"};
+    inline constexpr remote::procedure<"kv.put", void(std::string, std::string)> put;
+    inline constexpr remote::procedure<"kv.get", std::optional<std::string>(std::string)> get;
+    inline constexpr remote::procedure<"kv.erase", bool(std::string)> erase;
+    inline constexpr remote::procedure<"kv.keys", std::vector<std::string>()> keys;
 }
 ```
 
@@ -92,7 +92,7 @@ std::variant<int, std::monostate> result = co_await (client.async_call(add(1, 2)
 // result.index() == 1 means the call timed out and was cancelled
 
 // Notification: no response, no error reporting. log_event is declared in the shared header:
-//     inline constexpr remote::procedure<void(std::string)> log_event{"log_event"};
+//     inline constexpr remote::procedure<"log_event", void(std::string)> log_event;
 client.notify(log_event("started"));
 ```
 
@@ -113,7 +113,7 @@ std::string report = co_await client.async_call(build_report("2026").with_timeou
 A handler that returns `boost::asio::awaitable<T>` can wait without blocking the connection:
 
 ```cpp
-inline constexpr remote::procedure<std::string(std::string)> delayed_echo{"delayed_echo"};
+inline constexpr remote::procedure<"delayed_echo", std::string(std::string)> delayed_echo;
 
 server.add_procedure(delayed_echo, [](std::string text) -> boost::asio::awaitable<std::string> {
     boost::asio::steady_timer timer{co_await boost::asio::this_coro::executor, std::chrono::seconds{1}};

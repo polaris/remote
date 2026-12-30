@@ -10,10 +10,10 @@
 // The interface of the key-value store, shared by kv_server and kv_client.
 namespace kv {
 
-inline constexpr remote::procedure<void(std::string, std::string)> put{"kv.put"};
-inline constexpr remote::procedure<std::optional<std::string>(std::string)> get{"kv.get"};
-inline constexpr remote::procedure<bool(std::string)> erase{"kv.erase"};
-inline constexpr remote::procedure<std::vector<std::string>()> keys{"kv.keys"};
+inline constexpr remote::procedure<"kv.put", void(std::string, std::string)> put;
+inline constexpr remote::procedure<"kv.get", std::optional<std::string>(std::string)> get;
+inline constexpr remote::procedure<"kv.erase", bool(std::string)> erase;
+inline constexpr remote::procedure<"kv.keys", std::vector<std::string>()> keys;
 
 }   // namespace kv
 

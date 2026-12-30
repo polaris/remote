@@ -45,7 +45,7 @@ std::string what_of(const std::exception_ptr &ex) {
 }   // namespace
 
 TEST_CASE("requests round-trip through the wire format", "[protocol]") {
-    constexpr remote::procedure<void(int, std::string)> proc{"add"};
+    constexpr remote::procedure<"add", void(int, std::string)> proc;
     const auto call = proc(1, "two");
     const auto handle = unpack(remote::detail::pack_request(42, call.method(), call.params()));
     const message msg = parse_message(handle.get());
@@ -58,7 +58,7 @@ TEST_CASE("requests round-trip through the wire format", "[protocol]") {
 }
 
 TEST_CASE("requests without arguments carry an empty params array", "[protocol]") {
-    constexpr remote::procedure<void()> proc{"ping"};
+    constexpr remote::procedure<"ping", void()> proc;
     const auto handle = unpack(remote::detail::pack_request(1, proc.name(), proc().params()));
     const message msg = parse_message(handle.get());
 
@@ -68,7 +68,7 @@ TEST_CASE("requests without arguments carry an empty params array", "[protocol]"
 }
 
 TEST_CASE("notifications round-trip through the wire format", "[protocol]") {
-    constexpr remote::procedure<void(std::string)> proc{"log"};
+    constexpr remote::procedure<"log", void(std::string)> proc;
     const auto handle = unpack(remote::detail::pack_notification(proc.name(), proc("hello").params()));
     const message msg = parse_message(handle.get());
 

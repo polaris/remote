@@ -72,16 +72,16 @@ struct append_entries_response {
     MSGPACK_DEFINE(term, success)
 };
 
-inline constexpr remote::procedure<int(int, int)> add{"add"};
-inline constexpr remote::procedure<std::string(const std::string &)> echo{"echo"};
-inline constexpr remote::procedure<void()> ping{"ping"};
-inline constexpr remote::procedure<std::tuple<int, std::string>(int)> describe{"describe"};
-inline constexpr remote::procedure<std::optional<std::string>(int)> lookup{"lookup"};
-inline constexpr remote::procedure<int(std::string)> fail{"fail"};
-inline constexpr remote::procedure<int(int)> delay{"delay"};
-inline constexpr remote::procedure<void(int)> record{"record"};
-inline constexpr remote::procedure<std::vector<int>(int)> range{"range"};
-inline constexpr remote::procedure<append_entries_response(append_entries_request)> append_entries{"append_entries"};
+inline constexpr remote::procedure<"add", int(int, int)> add;
+inline constexpr remote::procedure<"echo", std::string(const std::string &)> echo;
+inline constexpr remote::procedure<"ping", void()> ping;
+inline constexpr remote::procedure<"describe", std::tuple<int, std::string>(int)> describe;
+inline constexpr remote::procedure<"lookup", std::optional<std::string>(int)> lookup;
+inline constexpr remote::procedure<"fail", int(std::string)> fail;
+inline constexpr remote::procedure<"delay", int(int)> delay;
+inline constexpr remote::procedure<"record", void(int)> record;
+inline constexpr remote::procedure<"range", std::vector<int>(int)> range;
+inline constexpr remote::procedure<"append_entries", append_entries_response(append_entries_request)> append_entries;
 
 }   // namespace api
 
@@ -258,7 +258,7 @@ TEST_CASE_METHOD(fixture, "clients connect by host name and service", "[client]"
 TEST_CASE_METHOD(fixture, "unknown procedures are reported", "[server]") {
     connect();
 
-    constexpr remote::procedure<void()> missing{"missing"};
+    constexpr remote::procedure<"missing", void()> missing;
     CHECK(error_of([&] { run(client.async_call(missing(), asio::use_awaitable)); }) == remote::error::unknown_procedure);
 }
 
@@ -266,12 +266,12 @@ TEST_CASE_METHOD(fixture, "arguments that do not match the handler are reported"
     connect();
 
     SECTION("wrong type") {
-        constexpr remote::procedure<int(std::string, std::string)> add_strings{"add"};
+        constexpr remote::procedure<"add", int(std::string, std::string)> add_strings;
         CHECK(error_of([&] { run(client.async_call(add_strings("a", "b"), asio::use_awaitable)); })
               == remote::error::invalid_arguments);
     }
     SECTION("wrong number of arguments") {
-        constexpr remote::procedure<int(int, int, int)> add_three{"add"};
+        constexpr remote::procedure<"add", int(int, int, int)> add_three;
         CHECK(error_of([&] { run(client.async_call(add_three(1, 2, 3), asio::use_awaitable)); })
               == remote::error::invalid_arguments);
     }
@@ -280,7 +280,7 @@ TEST_CASE_METHOD(fixture, "arguments that do not match the handler are reported"
 TEST_CASE_METHOD(fixture, "results that do not match the declared type are reported", "[client]") {
     connect();
 
-    constexpr remote::procedure<std::string(int, int)> add_as_string{"add"};
+    constexpr remote::procedure<"add", std::string(int, int)> add_as_string;
     CHECK(error_of([&] { run(client.async_call(add_as_string(1, 2), asio::use_awaitable)); })
           == remote::error::invalid_result);
 }
@@ -449,7 +449,7 @@ TEST_CASE("servers close connections that send values nested deeper than the dep
 TEST_CASE("servers close connections that send arrays with more than max_elements", "[server]") {
     fixture f{remote::options{.max_elements = 4}};
     f.connect();
-    constexpr remote::procedure<void(std::vector<int>)> sum{"sum"};
+    constexpr remote::procedure<"sum", void(std::vector<int>)> sum;
 
     // Four elements are allowed: the request parses and reaches the method lookup.
     CHECK(error_of([&] { f.run(f.client.async_call(sum({1, 2, 3, 4}), asio::use_awaitable)); })

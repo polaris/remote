@@ -7,7 +7,7 @@
 #include <thread>
 
 int main() {
-    constexpr remote::procedure<int(int, int)> add{"add"};
+    constexpr remote::procedure<"add", int(int, int)> add;
 
     boost::asio::io_context io;
     auto work = boost::asio::make_work_guard(io);

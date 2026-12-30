@@ -116,8 +116,8 @@ public:
     ///
     /// Must be called before start(). Throws std::logic_error if the server has been started
     /// or a procedure with the same name is already registered.
-    template<typename Result, typename... Args, typename Handler>
-    void add_procedure(const procedure<Result(Args...)> &proc, Handler handler);
+    template<fixed_string Name, typename Result, typename... Args, typename Handler>
+    void add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler);
 
     /// Starts accepting connections. Throws std::logic_error if the server has been started.
     void start();
@@ -135,8 +135,8 @@ private:
     std::shared_ptr<detail::server_impl> impl_;
 };
 
-template<typename Result, typename... Args, typename Handler>
-void server::add_procedure(const procedure<Result(Args...)> &proc, Handler handler) {
+template<fixed_string Name, typename Result, typename... Args, typename Handler>
+void server::add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler) {
     using arguments = std::tuple<std::decay_t<Args>...>;
     static_assert(std::is_invocable_v<Handler &, std::decay_t<Args>...>,
                   "handler cannot be called with the procedure's arguments");
