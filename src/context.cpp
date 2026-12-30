@@ -22,7 +22,7 @@ bool context::cancelled() const noexcept {
 }
 
 remote::peer context::peer() const {
-    return remote::peer{call_->owner.weak_from_this(), call_->strand};
+    return remote::peer{call_->owner, call_->strand};
 }
 
 }   // namespace remote

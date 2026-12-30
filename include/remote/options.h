@@ -21,10 +21,19 @@ struct options {
     /// allocation. Values below 4, the size of a msgpack-rpc message, are treated as 4.
     std::size_t max_elements = std::size_t{1024} * 1024;
 
-    /// Client only: calls without a response within this time fail with `error::timed_out`.
-    /// Zero or negative means no timeout. A timeout is local: the server may still execute
-    /// the call.
+    /// Calls that this side makes, from a client or through a peer, fail with
+    /// `error::timed_out` without a response within this time. Zero or negative means no
+    /// timeout. The other side may still execute the call.
     std::chrono::milliseconds call_timeout{0};
+
+    /// The number of calls from the other side that one connection handles at a time: requests
+    /// until their responses have been written, and notifications until their handlers return.
+    /// At the limit, the connection stops reading, so a peer that sends calls faster than it
+    /// reads the responses cannot make this side buffer them. While this side waits for
+    /// responses of its own, it reads on, so that handlers which call the other side back cannot
+    /// deadlock, and refuses the calls beyond the limit: requests fail with
+    /// `error::overloaded`, and notifications are dropped. Zero is treated as 1.
+    std::size_t max_in_flight = 1024;
 };
 
 }   // namespace remote

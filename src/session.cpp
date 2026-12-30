@@ -12,6 +12,7 @@
 #include <boost/scope/scope_exit.hpp>
 #include <boost/system/system_error.hpp>
 
+#include <algorithm>
 #include <exception>
 #include <string>
 #include <utility>
@@ -47,16 +48,26 @@ void pending_call::complete() {
     signal.cancel();
 }
 
-incoming_call::incoming_call(session &owner, msgpack::object_handle message, std::string_view method,
-                             msgpack::object params, std::optional<std::uint32_t> msgid)
-        : owner{owner}
-        , strand{owner.get_executor()}
-        , message{std::move(message)}
-        , method{method}
-        , params{params}
-        , notification{!msgid.has_value()}
-        , msgid{msgid.value_or(0)}
+incoming_call::incoming_call(session &owner_session, msgpack::object_handle message_handle,
+                             std::string_view method_name, msgpack::object call_params,
+                             std::optional<std::uint32_t> call_msgid)
+        : owner{owner_session.weak_from_this()}
+        , strand{owner_session.get_executor()}
+        , message{std::move(message_handle)}
+        , method{method_name}
+        , params{call_params}
+        , notification{!call_msgid.has_value()}
+        , msgid{call_msgid.value_or(0)}
         , context{*this} {
+    owner_session.begin_in_flight();
+    // Should this allocation fail, the shared_ptr calls the deleter, which frees the place again.
+    place = std::shared_ptr<void>{nullptr, [weak_owner = owner](const void * /*unused*/) noexcept {
+                                      // The session may be gone: a response can be written after
+                                      // the session has ended.
+                                      if (const auto s = weak_owner.lock()) {
+                                          s->end_in_flight();
+                                      }
+                                  }};
 }
 
 void incoming_call::cancel() {
@@ -68,13 +79,24 @@ session::session(boost::asio::any_io_executor strand, any_stream stream, std::sh
                  const options &opts)
         : conn_{std::make_shared<connection>(std::move(stream), std::move(strand), opts)}
         , handlers_{std::move(handlers)}
-        , call_timeout_{opts.call_timeout} {
+        , call_timeout_{opts.call_timeout}
+        , max_in_flight_{std::max(opts.max_in_flight, std::size_t{1})}
+        , read_gate_{get_executor(), std::chrono::steady_clock::time_point::max()} {
 }
 
 boost::asio::awaitable<boost::system::error_code> session::run(std::shared_ptr<session> self) {
     boost::system::error_code reason;
     try {
         for (;;) {
+            while (self->must_pause_reading()) {
+                self->reader_paused_ = true;
+                co_await self->read_gate_.async_wait(boost::asio::as_tuple(boost::asio::deferred));
+                self->reader_paused_ = false;
+            }
+            if (!self->is_open()) {
+                // Closed while the reader paused.
+                throw boost::system::system_error{boost::asio::error::operation_aborted};
+            }
             self->dispatch(co_await self->conn_->receive());
         }
     } catch (const boost::system::system_error &ex) {
@@ -95,23 +117,72 @@ void session::dispatch(msgpack::object_handle handle) {
     if (const auto *resp = std::get_if<response>(&msg)) {
         on_response(*resp, std::move(handle));
     } else if (const auto *req = std::get_if<request>(&msg)) {
+        // At the limit, the reader goes on only to receive the responses to this side's calls.
+        // Calls that come along find no place, and holding them back would need the reader to
+        // stop: they are refused.
+        if (in_flight_ >= max_in_flight_) {
+            refuse(req->msgid);
+            return;
+        }
         auto call = std::make_shared<incoming_call>(*this, std::move(handle), req->method, req->params, req->msgid);
         // Registered right away: a remote.cancel for it may be the next message.
         incoming_.try_emplace(req->msgid, call.get());
-        // Each call runs in a coroutine of its own, so that a handler that waits does not hold up
-        // the calls behind it. The cancellation slot of the coroutine refers to the call's signal,
-        // so the completion handler holds the call: it outlives the coroutine.
-        const boost::asio::cancellation_slot slot = call->cancellation.slot();
-        boost::asio::co_spawn(get_executor(), serve_request(shared_from_this(), call),
-                              boost::asio::bind_cancellation_slot(slot, [call](const std::exception_ptr & /*ex*/) {}));
+        start(std::move(call));
     } else {
         const auto &notif = std::get<notification>(msg);
         if (notif.method == cancel_method) {
+            // Handled even at the limit: it may free a place.
             on_cancel(notif.params);
             return;
         }
-        boost::asio::co_spawn(get_executor(), serve_notification(shared_from_this(), notif, std::move(handle)),
+        if (in_flight_ >= max_in_flight_) {
+            return;   // a notification has no response to refuse it with, so it is dropped
+        }
+        start(std::make_shared<incoming_call>(*this, std::move(handle), notif.method, notif.params, std::nullopt));
+    }
+}
+
+void session::start(std::shared_ptr<incoming_call> call) {
+    // Each call runs in a coroutine of its own, so that a handler that waits does not hold up
+    // the calls behind it.
+    if (call->notification) {
+        boost::asio::co_spawn(get_executor(), serve_notification(shared_from_this(), std::move(call)),
                               boost::asio::detached);
+        return;
+    }
+    try {
+        // The cancellation slot of the coroutine refers to the call's signal, so the completion
+        // handler holds the call: it outlives the coroutine.
+        const boost::asio::cancellation_slot slot = call->cancellation.slot();
+        boost::asio::co_spawn(get_executor(), serve_request(shared_from_this(), call),
+                              boost::asio::bind_cancellation_slot(slot, [call](const std::exception_ptr & /*ex*/) {}));
+    } catch (...) {
+        // Out of memory. Without its coroutine, nothing would unregister the call.
+        end_incoming(*call);
+        throw;
+    }
+}
+
+void session::refuse(std::uint32_t msgid) {
+    conn_->send({.header = pack_error(msgid, error::overloaded, "too many calls"), .payload = {}});
+}
+
+void session::end_in_flight() noexcept {
+    --in_flight_;
+    wake_reader();
+}
+
+bool session::must_pause_reading() const noexcept {
+    return is_open() && in_flight_ >= max_in_flight_ && waiting_calls_ == 0;
+}
+
+void session::wake_reader() noexcept {
+    if (reader_paused_) {
+        try {
+            read_gate_.cancel();
+        } catch (...) {  // NOLINT(bugprone-empty-catch): called while calls are destroyed
+            // Cancelling a timer does not fail; the function only reports errors as exceptions.
+        }
     }
 }
 
@@ -147,6 +218,7 @@ void session::on_response(const response &resp, msgpack::object_handle handle) {
     if (call_ptr == nullptr) {
         return;   // the late response to a call given up on
     }
+    --waiting_calls_;
     pending_call &call = *call_ptr;
     if (resp.error.is_nil()) {
         call.result = resp.result;
@@ -181,17 +253,18 @@ boost::asio::awaitable<void> session::serve_request(std::shared_ptr<session> sel
     } catch (...) {
         response = {.header = pack_error(msgid, error::procedure_failed, "unknown exception"), .payload = {}};
     }
-    // Even a cancelled request is answered: the response frees its msgid on the other side.
+    // Even a cancelled request is answered: the response frees its msgid on the other side. The
+    // call stays in flight until the response has been written.
+    response.keep_alive = std::move(call->place);
     self->conn_->send(std::move(response));
 }
 
-boost::asio::awaitable<void> session::serve_notification(std::shared_ptr<session> self, notification notif,
-                                                         msgpack::object_handle handle) {
-    incoming_call call{*self, std::move(handle), notif.method, notif.params, std::nullopt};
+boost::asio::awaitable<void> session::serve_notification(std::shared_ptr<session> self,
+                                                         std::shared_ptr<incoming_call> call) {
     try {
-        const auto it = self->handlers_->find(notif.method);
+        const auto it = self->handlers_->find(call->method);
         if (it != self->handlers_->end()) {
-            co_await it->second(call.context, notif.params);
+            co_await it->second(call->context, call->params);
         }
     } catch (...) {  // NOLINT(bugprone-empty-catch): see below
         // Notifications have no response, so there is nobody to report the error to.
@@ -212,6 +285,9 @@ boost::asio::awaitable<msgpack::object_handle> session::call(std::shared_ptr<ses
     pending_call call{self->get_executor(), deadline_after(timeout.value_or(self->call_timeout_))};
     const boost::scope::scope_exit unregister{[&] { self->end_call(call); }};
     self->start_call(call, method, std::move(params));
+    // A reader that paused at the limit of calls in flight must go on: only it can deliver
+    // the response.
+    self->wake_reader();
 
     if (!call.done) {
         auto [ec] = co_await call.signal.async_wait(boost::asio::as_tuple(boost::asio::deferred));
@@ -235,10 +311,12 @@ void session::start_call(pending_call &call, std::string_view method, msgpack::s
     outgoing_message request{.header = pack_request_header(msgid, method), .payload = std::move(params)};
     calls_.emplace(msgid, &call);
     call.msgid = msgid;
+    ++waiting_calls_;
     try {
         conn_->send(std::move(request));
     } catch (...) {
         calls_.erase(msgid);
+        --waiting_calls_;
         throw;
     }
 }
@@ -249,6 +327,7 @@ void session::end_call(const pending_call &call) noexcept {
     if (it != calls_.end() && it->second == &call) {
         // Keeps the entry, so that no allocation can fail here.
         it->second = nullptr;
+        --waiting_calls_;
     }
 }
 
@@ -258,12 +337,14 @@ void session::notify(outgoing_message notification) {
 
 void session::close() {
     conn_->close();
+    wake_reader();
 }
 
 void session::fail_pending_calls(const boost::system::error_code &reason) {
     // No response arrives anymore, so every message ID is free.
     auto calls = std::move(calls_);
     calls_.clear();
+    waiting_calls_ = 0;
     for (const auto &[msgid, call] : calls) {
         if (call != nullptr) {
             call->error = std::make_exception_ptr(boost::system::system_error{reason});

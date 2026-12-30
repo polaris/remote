@@ -9,6 +9,7 @@
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/experimental/parallel_group.hpp>
 #include <boost/asio/io_context.hpp>
@@ -19,6 +20,7 @@
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/write.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -102,6 +104,9 @@ inline constexpr remote::procedure<"record_kind", void(int)> record_kind;
 inline constexpr remote::procedure<"greet", std::string()> greet;
 inline constexpr remote::procedure<"subscribe", void()> subscribe;
 inline constexpr remote::procedure<"probe_client", bool()> probe_client;
+
+// track waits like delay, and records how many of its calls run at a time.
+inline constexpr remote::procedure<"track", int(int)> track;
 
 // wait_forever waits until it is cancelled; wait_cancelled reports whether it was.
 inline constexpr remote::procedure<"wait_forever", void()> wait_forever;
@@ -196,6 +201,13 @@ struct fixture {
                     cancelled_wait = ec == asio::error::operation_aborted && ctx.cancelled();
                     cancellation_seen.cancel();
                 });
+        server.add_procedure(api::track, [this](int milliseconds) -> asio::awaitable<int> {
+            most_running = std::max(most_running, ++running);
+            asio::steady_timer timer{co_await asio::this_coro::executor, std::chrono::milliseconds{milliseconds}};
+            co_await timer.async_wait(asio::use_awaitable);
+            --running;
+            co_return milliseconds;
+        });
         server.add_procedure(api::wait_cancelled, [this]() -> asio::awaitable<bool> {
             if (!cancelled_wait) {
                 co_await cancellation_seen.async_wait(asio::as_tuple(asio::use_awaitable));
@@ -259,6 +271,10 @@ struct fixture {
     // when it returns, and then cancellation_seen is cancelled.
     std::optional<bool> cancelled_wait;
     asio::steady_timer cancellation_seen{io, asio::steady_timer::time_point::max()};
+
+    // How many calls of track run, and the most that ran at a time.
+    int running = 0;
+    int most_running = 0;
 };
 
 boost::system::error_code error_of(const std::function<void()> &f) {
@@ -795,6 +811,115 @@ TEST_CASE_METHOD(fixture, "handlers are cancelled when their connection is lost"
     client.close();
     connect();
     CHECK(run(client.async_call(api::wait_cancelled(), asio::use_awaitable)));
+}
+
+TEST_CASE("connections handle at most max_in_flight calls at a time", "[server][backpressure]") {
+    fixture f{remote::options{.max_in_flight = 2}};
+    f.connect();
+
+    constexpr int call_count = 6;
+    using operation = decltype(f.client.async_call(api::track(0), asio::deferred));
+    std::vector<operation> operations;
+    operations.reserve(call_count);
+    for (int i = 0; i < call_count; ++i) {
+        operations.push_back(f.client.async_call(api::track(20), asio::deferred));
+    }
+    const auto [order, errors, results] = f.run(asio::experimental::make_parallel_group(std::move(operations))
+                                                        .async_wait(asio::experimental::wait_for_all(),
+                                                                    asio::use_awaitable));
+    for (int i = 0; i < call_count; ++i) {
+        REQUIRE(!errors[static_cast<std::size_t>(i)]);
+        REQUIRE(results[static_cast<std::size_t>(i)] == 20);
+    }
+    CHECK(f.most_running == 2);
+}
+
+TEST_CASE("calls beyond max_in_flight are refused while the connection waits for a response",
+          "[server][backpressure][bidi]") {
+    fixture f{remote::options{.max_in_flight = 1}};
+    f.connect();
+
+    // The handler of greet calls the client back, so the server reads on to receive the response,
+    // past the calls sent after greet. They find no place: the server refuses the request, and
+    // drops the notification, which it cannot refuse.
+    std::optional<std::string> greeting;
+    f.client.async_call(api::greet(), [&](const std::exception_ptr &ex, std::string text) {
+        CHECK(!ex);
+        greeting = std::move(text);
+    });
+    f.client.notify(api::record(1));
+    const auto refused = f.run(error_code_of(f.client.async_call(api::record(2), asio::use_awaitable)));
+    CHECK(refused == remote::error::overloaded);
+    CHECK(refused == remote::condition::retryable);
+    CHECK(refused == remote::condition::not_executed);
+
+    // Once greet is done, the server takes calls again. Calls are handled in order, so the
+    // notification would have been recorded before this call.
+    f.run(f.client.async_call(api::record(3), asio::use_awaitable));
+    CHECK(greeting == "hello client");
+    CHECK(f.recorded == std::vector{3});
+}
+
+TEST_CASE("a peer that does not read its responses stops the connection from reading", "[server][backpressure]") {
+    asio::io_context io;
+    remote::server server{io.get_executor(), remote::options{.max_in_flight = 2}};
+    int invoked = 0;
+    server.add_procedure(api::echo, [&invoked](const std::string &text) {
+        ++invoked;
+        return text;
+    });
+    server.start();
+    constexpr std::size_t pipe_capacity = std::size_t{64} * 1024;
+    auto [ours, theirs] = remote::make_pipe(io.get_executor(), pipe_capacity);
+    server.serve(std::move(theirs));
+
+    // Requests, and so responses, larger than the pipe holds: they pass only while the other end
+    // reads.
+    constexpr int request_count = 10;
+    msgpack::sbuffer requests;
+    for (int i = 0; i < request_count; ++i) {
+        const auto call = api::echo(std::string(2 * pipe_capacity, 'x'));
+        const msgpack::sbuffer request =
+                remote::detail::pack_request(static_cast<std::uint32_t>(i), call.method(), call.params());
+        requests.write(request.data(), request.size());
+    }
+    bool written = false;
+    asio::co_spawn(
+            io,
+            [&]() -> asio::awaitable<void> {
+                co_await asio::async_write(ours, asio::buffer(requests.data(), requests.size()), asio::use_awaitable);
+                written = true;
+            },
+            asio::detached);
+    io.run_for(100ms);
+    // The first response fills the pipe, so both calls stay in flight, and the server stops reading.
+    CHECK(invoked == 2);
+    CHECK_FALSE(written);
+
+    // Reading the responses lets the server go on.
+    int responses = 0;
+    asio::co_spawn(
+            io,
+            [&]() -> asio::awaitable<void> {
+                msgpack::unpacker unpacker;
+                msgpack::object_handle handle;
+                while (responses < request_count) {
+                    unpacker.reserve_buffer(pipe_capacity);
+                    const std::size_t n = co_await ours.async_read_some(
+                            asio::buffer(unpacker.buffer(), unpacker.buffer_capacity()), asio::use_awaitable);
+                    unpacker.buffer_consumed(n);
+                    while (unpacker.next(handle)) {
+                        ++responses;
+                    }
+                }
+                io.stop();
+            },
+            asio::detached);
+    io.restart();
+    io.run_for(test_timeout);
+    CHECK(responses == request_count);
+    CHECK(invoked == request_count);
+    CHECK(written);
 }
 
 TEST_CASE_METHOD(fixture, "clients reject procedures added after connecting", "[client]") {

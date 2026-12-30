@@ -13,8 +13,8 @@ namespace remote {
 
 /// Errors reported by remote.
 ///
-/// The numeric values of `unknown_procedure`, `invalid_arguments` and `procedure_failed` are
-/// part of the wire format: a server sends them in the error object of a response.
+/// The numeric values of `unknown_procedure`, `invalid_arguments`, `procedure_failed` and
+/// `overloaded` are part of the wire format: they are sent in the error object of a response.
 enum class error {
     not_connected = 1,      ///< The client has no open connection.
     protocol_error = 2,     ///< The peer sent a message that is not valid msgpack-rpc.
@@ -25,6 +25,7 @@ enum class error {
     invalid_result = 7,     ///< The result cannot be converted to the declared result type.
     timed_out = 8,          ///< The operation did not complete within the configured timeout.
     msgid_in_use = 9,       ///< No longer reported: calls skip message ids that are still in use.
+    overloaded = 10,        ///< The other side was handling too many calls, and refused this one.
 };
 
 /// Groups of errors that call for the same reaction, wherever the error came from: from remote,
@@ -40,9 +41,9 @@ enum class condition {
     /// time. Such a call may still have been executed; see `not_executed`.
     retryable = 1,
 
-    /// The server did not execute the call: it was never sent, or the server rejected it before
-    /// running the procedure. A call that is retryable and not executed can be sent again even
-    /// if the procedure is not idempotent.
+    /// The other side did not execute the call: it was never sent, or the other side rejected it
+    /// before running the procedure. A call that is retryable and not executed can be sent again
+    /// even if the procedure is not idempotent.
     not_executed = 2,
 };
 

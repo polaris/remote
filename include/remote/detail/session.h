@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <memory>
@@ -46,18 +47,25 @@ struct pending_call {
 
 class session;
 
-/// A call that the other side makes, while this side serves it. The coroutine that serves it
-/// holds the session.
+/// A call that the other side makes, while its handler runs.
 struct incoming_call {
-    /// For a notification, which has no msgid, pass std::nullopt.
-    incoming_call(session &owner, msgpack::object_handle message, std::string_view method, msgpack::object params,
-                  std::optional<std::uint32_t> msgid);
+    /// Takes a place among the calls in flight. For a notification, which has no msgid, pass
+    /// std::nullopt.
+    incoming_call(session &owner_session, msgpack::object_handle message_handle, std::string_view method_name,
+                  msgpack::object call_params, std::optional<std::uint32_t> call_msgid);
+
+    ~incoming_call() = default;
+
+    incoming_call(const incoming_call &) = delete;
+    incoming_call &operator=(const incoming_call &) = delete;
+    incoming_call(incoming_call &&) = delete;
+    incoming_call &operator=(incoming_call &&) = delete;
 
     /// Cancels the handler: the asynchronous operation it waits for fails with
     /// boost::asio::error::operation_aborted, and so does the next one it starts. Strand only.
     void cancel();
 
-    session &owner;
+    const std::weak_ptr<session> owner;
     const boost::asio::any_io_executor strand;
     const msgpack::object_handle message;   // owns what method and params refer to
     const std::string_view method;
@@ -69,6 +77,11 @@ struct incoming_call {
     // Bound to the coroutine that serves a request, so that it outlives that coroutine.
     boost::asio::cancellation_signal cancellation;
     std::atomic<bool> cancelled{false};
+
+    // The call's place among the calls in flight, freed when the last copy is destroyed. A
+    // request hands it to its response, so that the place stays taken until the response has
+    // been written, while the memory of the request is freed once the handler is done.
+    std::shared_ptr<void> place;
 };
 
 /// One connection, seen the same way from both of its ends: this side sends calls and receives
@@ -111,6 +124,12 @@ public:
     /// For tests: the message ID that the next call tries first.
     void set_next_msgid(std::uint32_t msgid) noexcept { next_msgid_ = msgid; }
 
+    /// Called by incoming_call when it takes a place among the calls in flight.
+    void begin_in_flight() noexcept { ++in_flight_; }
+
+    /// Frees a place, and lets a reader that paused at the limit go on.
+    void end_in_flight() noexcept;
+
 private:
     /// Registers a call under a message ID that no other call of this session uses, and sends
     /// the request: a header packed for that ID, followed by the params as they were
@@ -124,14 +143,27 @@ private:
 
     void dispatch(msgpack::object_handle handle);
 
+    /// Spawns the coroutine that serves the call.
+    void start(std::shared_ptr<incoming_call> call);
+
+    /// Answers a request that finds no place among the calls in flight with error::overloaded.
+    void refuse(std::uint32_t msgid);
+
+    /// Backpressure: the reader stops while max_in_flight calls from the other side are in
+    /// flight, unless this side waits for responses of its own, which only the reader can
+    /// deliver.
+    bool must_pause_reading() const noexcept;
+
+    /// Lets the reader reconsider whether to pause. Nothing happens if it does not wait.
+    void wake_reader() noexcept;
+
     void on_response(const response &resp, msgpack::object_handle handle);
 
     static boost::asio::awaitable<void> serve_request(std::shared_ptr<session> self,
                                                       std::shared_ptr<incoming_call> call);
 
-    // `handle` owns the memory that the notification refers to.
-    static boost::asio::awaitable<void> serve_notification(std::shared_ptr<session> self, notification notif,
-                                                           msgpack::object_handle handle);
+    static boost::asio::awaitable<void> serve_notification(std::shared_ptr<session> self,
+                                                           std::shared_ptr<incoming_call> call);
 
     /// Handles remote.cancel: cancels the handler of the request with the msgid in params.
     void on_cancel(const msgpack::object &params);
@@ -147,15 +179,24 @@ private:
     const std::shared_ptr<connection> conn_;
     const std::shared_ptr<const handler_table> handlers_;
     const std::chrono::milliseconds call_timeout_;
+    const std::size_t max_in_flight_;
 
     // The message IDs in use: of the calls this side made that wait for a response, and, mapped
     // to nullptr, of calls given up on whose responses are still to come.
     std::unordered_map<std::uint32_t, pending_call *> calls_;
+    std::size_t waiting_calls_ = 0;   // the entries of calls_ that are not nullptr
     std::uint32_t next_msgid_ = 0;
 
     // The requests from the other side whose handlers run, by msgid. A request that reuses the
     // msgid of one that still runs is served all the same, but cannot be cancelled.
     std::unordered_map<std::uint32_t, incoming_call *> incoming_;
+
+    // The calls from the other side that this side is not done with yet.
+    std::size_t in_flight_ = 0;
+
+    // The reader waits on it while it pauses; wake_reader() cancels the wait.
+    boost::asio::steady_timer read_gate_;
+    bool reader_paused_ = false;
 };
 
 }   // namespace remote::detail

@@ -29,6 +29,7 @@ int sum = co_await client.async_call(add(1, 2));
 - **Any byte stream.** TCP out of the box; Unix domain sockets, TLS streams and in-memory pipes through `server::serve` and `client::attach`.
 - **Interoperable.** The wire format is plain msgpack-rpc, so implementations in other languages can talk to it.
 - **Robust against bad input.** A malformed or oversized message closes only the offending connection.
+- **Backpressure.** A connection handles a bounded number of calls from the other side at a time, and stops reading at the limit.
 
 ## Example
 
@@ -228,6 +229,7 @@ Failures are thrown as `boost::system::system_error`. The error code tells you w
 | `remote::error::message_too_large` | A response exceeded one of the client's [message limits](#message-limits). A request that exceeds the server's limits closes the connection instead. |
 | `remote::error::timed_out` | No response within `remote::options::call_timeout`. The server may still have run the call. |
 | `remote::error::msgid_in_use` | No longer reported: calls skip message IDs that are still in use. |
+| `remote::error::overloaded` | The other side was handling `max_in_flight` calls and refused this one without running it. See [Backpressure](#backpressure). |
 | `boost::asio::error::*` | Transport errors, and `operation_aborted` for cancelled calls. |
 
 ## Message limits
@@ -246,6 +248,19 @@ What the caller sees depends on which side the limit was exceeded:
 - **A request, on the server.** The server has no way to report the error, so it closes the connection. The client's calls on it fail with a transport error such as `boost::asio::error::eof`, as for any closed connection.
 
 msgpack allocates storage for the elements of an array or map when it reads its header, before the elements arrive. One message can therefore make a connection reserve up to about 32 × `max_elements` × 48 bytes, 1.5 GiB with the defaults. Most of that is address space that is never touched: memory is only used as elements arrive, up to about 24 times the bytes received. When serving untrusted peers, lower `max_elements` and `max_message_size` to what your procedures need.
+
+## Backpressure
+
+A connection handles at most `remote::options::max_in_flight` calls from the other side at a time, 1024 by default. A request counts until its response has been written, and a notification until its handler returns. At the limit, the connection stops reading: the stream fills up, and the other side's writes wait. So a peer that sends calls faster than they are handled, or that does not read its responses, cannot make this side buffer them.
+
+There is one exception. While this side waits for responses to calls of its own, it reads on, since only the reader can deliver them; otherwise a handler that calls the other side back would wait forever. Calls that arrive meanwhile beyond the limit are refused:
+
+- A request fails right away with `remote::error::overloaded`. It was not executed, so it can be sent again even if the procedure is not idempotent: the error belongs to `remote::condition::retryable` and `remote::condition::not_executed`.
+- A notification is dropped, since there is no response to refuse it with.
+
+Refusing these calls instead of queueing them bounds the memory that calls take, and keeps calls in both directions free of deadlocks: a handler on the other side that calls back into this side at its limit fails, rather than waiting for a place that its own caller holds.
+
+The refusals are small, but they are buffered like any other message. A peer that never answers this side's call, and never reads, could keep this side refusing and buffering. When you call peers you do not trust, set a `call_timeout`: once this side gives up waiting, it stops reading at the limit again.
 
 ## Wire protocol
 
@@ -349,6 +364,7 @@ target_link_libraries(app PRIVATE remote::remote)
 - **One strand per connection.** Each connection, on client and server, runs on its own strand. Its reads, writes and bookkeeping are serialized without locks. Handlers for different server connections can run in parallel if the `io_context` runs on several threads, so handlers that share state must synchronize. `kv_store` in the example shows one way, with a strand.
 - **One session per connection.** Client and server share the code that serves a connection. A session sends calls and matches the responses to them by message ID, and it runs the handlers for the calls it receives. It allocates message IDs on its strand, and skips those still in use. An ID stays in use until its response arrives, even after its call has been cancelled or has timed out, so a late response never reaches another call. A `peer` refers to its session through a `weak_ptr`, so a handler that keeps one does not keep the connection alive, and no cycle of `shared_ptr`s can form.
 - **Write queue.** While a write is in flight, outgoing messages wait in a queue. When the write completes, everything queued goes out together in one gathering write. Messages are not copied into one buffer for that: each message's header is packed for it, and the arguments or the result follow as they were serialized.
+- **Backpressure in the read loop.** A call from the other side holds its place among the calls in flight until the message that answers it leaves the write queue: the place is a small token that frees itself when destroyed, and the queued response carries it. The memory of the request is freed sooner, once the handler is done. At the limit, the read loop waits on a timer that never expires, and freeing a place cancels that wait. Because only the read loop delivers responses, it reads on while this side waits for some, and refuses the calls that find no place.
 - **Coroutines throughout.** The accept loop, connection read loops and each request are coroutines. A pending call waits on a timer that the response reader cancels, which also gives per-operation cancellation for free.
 - **Eager serialization.** `add(1, 2)` serializes the arguments immediately, so the arguments never need to outlive an asynchronous call.
 - **Large values stay in the read buffer.** Strings, binaries and extension values of 64 KiB or more refer to the buffer they were read into; smaller ones are copied. A small value therefore never keeps a whole read buffer alive while its request is being handled.
@@ -363,10 +379,6 @@ typst compile --root . docs/tour/tour.typ           # the code, station by stati
 ```
 
 The tour is also available as a [CodeTour](https://marketplace.visualstudio.com/items?itemName=vsls-contrib.codetour) for VS Code in `.tours/remote.tour`. It is generated by `docs/tour/codetour.py`.
-
-## Limitations
-
-- No backpressure: a peer that sends requests faster than it reads responses makes the server buffer them.
 
 ## License
 

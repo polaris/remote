@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <variant>
@@ -64,6 +65,8 @@ using message = std::variant<request, response, notification>;
 struct outgoing_message {
     msgpack::sbuffer header;
     msgpack::sbuffer payload;
+    /// Released once the message has been written, or dropped because the connection closed.
+    std::shared_ptr<void> keep_alive = nullptr;
 };
 
 /// Throws boost::system::system_error with error::protocol_error if obj is not a valid message.

@@ -40,6 +40,7 @@ TEST_CASE("transient failures are retryable, wherever they come from", "[error]"
     // From remote:
     CHECK(boost::system::error_code{error::not_connected} == condition::retryable);
     CHECK(boost::system::error_code{error::timed_out} == condition::retryable);
+    CHECK(boost::system::error_code{error::overloaded} == condition::retryable);
     // From the operating system, which uses different codes on each platform:
     CHECK(boost::system::error_code{asio_error::eof} == condition::retryable);
     CHECK(boost::system::error_code{asio_error::connection_reset} == condition::retryable);
@@ -61,6 +62,7 @@ TEST_CASE("errors before the procedure ran are not executed", "[error]") {
     CHECK(boost::system::error_code{error::not_connected} == condition::not_executed);
     CHECK(boost::system::error_code{error::unknown_procedure} == condition::not_executed);
     CHECK(boost::system::error_code{error::invalid_arguments} == condition::not_executed);
+    CHECK(boost::system::error_code{error::overloaded} == condition::not_executed);
 
     // The procedure ran and threw, or ran and its response was lost.
     CHECK(boost::system::error_code{error::procedure_failed} != condition::not_executed);
