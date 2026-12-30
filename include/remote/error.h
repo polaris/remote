@@ -3,6 +3,9 @@
 
 #include <boost/system/error_code.hpp>
 
+#include <format>
+#include <string>
+#include <string_view>
 #include <type_traits>
 
 namespace remote {
@@ -33,5 +36,15 @@ inline boost::system::error_code make_error_code(error e) noexcept {
 
 template<>
 struct boost::system::is_error_code_enum<remote::error> : std::true_type {};
+
+/// Formats an error as its message, for example "timed out". Accepts the format specification
+/// of a string, so `std::format("{:>12}", remote::error::timed_out)` aligns it.
+template<>
+struct std::formatter<remote::error> : std::formatter<std::string_view> {
+    auto format(remote::error e, std::format_context &ctx) const {
+        const std::string message = remote::make_error_code(e).message();
+        return std::formatter<std::string_view>::format(message, ctx);
+    }
+};
 
 #endif //REMOTE_ERROR_H

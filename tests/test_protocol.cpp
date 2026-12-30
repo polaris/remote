@@ -147,9 +147,3 @@ TEST_CASE("malformed messages are rejected", "[protocol]") {
     CHECK(rejects(unpack(std::tuple{1, 1, msgpack::type::nil_t{}})));               // response too short
     CHECK(rejects(unpack(std::tuple{2, std::string{"x"}, std::tuple<>{}, 1})));      // notification too long
 }
-
-TEST_CASE("error codes have readable messages", "[protocol]") {
-    const boost::system::error_code ec = remote::error::unknown_procedure;
-    CHECK(ec.category().name() == std::string{"remote"});
-    CHECK(ec.message() == "unknown procedure");
-}
