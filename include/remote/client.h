@@ -4,6 +4,8 @@
 #include "error.h"
 #include "options.h"
 #include "procedure.h"
+#include "transport.h"
+#include "detail/any_stream.h"
 #include "detail/protocol.h"
 
 #include <boost/asio/any_io_executor.hpp>
@@ -52,6 +54,9 @@ public:
 
     void notify(outgoing_message notification);
 
+    /// Replaces the connection with one over the given stream. Thread-safe.
+    void attach(any_stream stream);
+
     void close();
 
     std::uint32_t next_msgid() noexcept;
@@ -68,7 +73,7 @@ private:
     static boost::asio::awaitable<void> receive_responses(std::shared_ptr<client_impl> self,
                                                           std::shared_ptr<connection> conn);
 
-    static void attach(const std::shared_ptr<client_impl> &self, boost::asio::ip::tcp::socket socket);
+    static void replace_connection(const std::shared_ptr<client_impl> &self, any_stream stream);
 
     /// Sends a request and waits for the response. Returns the handle that owns the result.
     static boost::asio::awaitable<msgpack::object_handle> transact(std::shared_ptr<client_impl> self,
@@ -141,6 +146,13 @@ public:
     template<typename Token = boost::asio::default_completion_token_t<executor_type>>
     auto async_connect(std::string host, std::string service, Token &&token = {});
 
+    /// Uses a stream that is already connected, replacing an existing connection: a Unix
+    /// domain socket, a TLS stream after its handshake, or one end of a pipe from make_pipe().
+    /// The stream may run on another executor; the client still completes its operations on
+    /// its own. Calls started after attach() returns, on the same thread, use the stream.
+    template<async_stream Stream>
+    void attach(Stream stream);
+
     /// Calls a remote procedure:
     ///
     ///     int sum = co_await client.async_call(add(1, 2));
@@ -187,6 +199,11 @@ auto client::async_connect(std::string host, std::string service, Token &&token)
     return boost::asio::co_spawn(impl_->strand(),
                                  detail::client_impl::connect(impl_, std::move(host), std::move(service)),
                                  std::forward<Token>(token));
+}
+
+template<async_stream Stream>
+void client::attach(Stream stream) {
+    impl_->attach(detail::any_stream{std::move(stream)});
 }
 
 template<typename Result, typename Token>

@@ -20,6 +20,14 @@ namespace detail {
 
 namespace {
 
+// Requests and responses are small and latency-bound; do not let Nagle's algorithm hold them
+// back. Failure is not fatal: it happens when the peer has already disconnected, which the
+// first read reports.
+void disable_nagle(boost::asio::ip::tcp::socket &socket) {
+    boost::system::error_code ignored;
+    socket.set_option(boost::asio::ip::tcp::no_delay{true}, ignored);
+}
+
 // The point in time a call times out. Zero or negative means never. Timeouts too large to
 // add to the current time also mean never; adding them would overflow the time_point.
 std::chrono::steady_clock::time_point deadline_after(std::chrono::milliseconds timeout) {
@@ -71,7 +79,8 @@ boost::asio::awaitable<void> client_impl::connect(std::shared_ptr<client_impl> s
                                                   boost::asio::ip::tcp::endpoint endpoint) {
     boost::asio::ip::tcp::socket socket{self->strand_};
     co_await socket.async_connect(endpoint, boost::asio::deferred);
-    attach(self, std::move(socket));
+    disable_nagle(socket);
+    replace_connection(self, any_stream{std::move(socket)});
 }
 
 boost::asio::awaitable<void> client_impl::connect(std::shared_ptr<client_impl> self, std::string host,
@@ -80,15 +89,22 @@ boost::asio::awaitable<void> client_impl::connect(std::shared_ptr<client_impl> s
     const auto endpoints = co_await resolver.async_resolve(host, service, boost::asio::deferred);
     boost::asio::ip::tcp::socket socket{self->strand_};
     co_await boost::asio::async_connect(socket, endpoints, boost::asio::deferred);
-    attach(self, std::move(socket));
+    disable_nagle(socket);
+    replace_connection(self, any_stream{std::move(socket)});
 }
 
-void client_impl::attach(const std::shared_ptr<client_impl> &self, boost::asio::ip::tcp::socket socket) {
+void client_impl::attach(any_stream stream) {
+    boost::asio::dispatch(strand_, [self = shared_from_this(), stream = std::move(stream)]() mutable {
+        replace_connection(self, std::move(stream));
+    });
+}
+
+void client_impl::replace_connection(const std::shared_ptr<client_impl> &self, any_stream stream) {
     if (self->connection_) {
         // The old connection's receive loop fails the calls that are still waiting on it.
         self->connection_->close();
     }
-    self->connection_ = std::make_shared<connection>(std::move(socket), self->options_);
+    self->connection_ = std::make_shared<connection>(std::move(stream), self->strand_, self->options_);
     boost::asio::co_spawn(self->strand_, receive_responses(self, self->connection_), boost::asio::detached);
 }
 

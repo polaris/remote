@@ -3,6 +3,8 @@
 
 #include "options.h"
 #include "procedure.h"
+#include "transport.h"
+#include "detail/any_stream.h"
 #include "detail/unique_function.h"
 
 #include <boost/asio/any_io_executor.hpp>
@@ -107,7 +109,8 @@ boost::asio::awaitable<msgpack::sbuffer> invoke(Handler *handler, Tuple argument
 
 }   // namespace detail
 
-/// Accepts TCP connections and serves msgpack-rpc requests.
+/// Serves msgpack-rpc requests: on the TCP connections it accepts, and on any connected stream
+/// given to serve().
 ///
 /// Register all procedures, then call start(). Each connection is served on its own strand, so
 /// handlers for one connection never run concurrently. Handlers for different connections may
@@ -119,6 +122,9 @@ public:
     /// Binds to the endpoint immediately. Port 0 selects a free port; see local_endpoint().
     server(const executor_type &executor, const boost::asio::ip::tcp::endpoint &endpoint,
            const options &opts = {});
+
+    /// Does not listen: serves only the streams given to serve().
+    explicit server(const executor_type &executor, const options &opts = {});
 
     server(const server &) = delete;
     server &operator=(const server &) = delete;
@@ -143,15 +149,27 @@ public:
     /// Starts accepting connections. Throws std::logic_error if the server has been started.
     void start();
 
+    /// Serves a stream that is already connected: a Unix domain socket from an acceptor of your
+    /// own, a TLS stream after its handshake, or one end of a pipe from make_pipe(). The stream
+    /// may run on another executor; its handlers still run on a strand of the server's.
+    ///
+    /// Thread-safe. Throws std::logic_error if the server has not been started. A stream given
+    /// to a stopped server is closed.
+    template<async_stream Stream>
+    void serve(Stream stream);
+
     /// Stops accepting connections and closes all open connections. Thread-safe.
     void stop();
 
+    /// The endpoint the server listens on. Throws std::logic_error if it does not listen.
     boost::asio::ip::tcp::endpoint local_endpoint() const;
 
     executor_type get_executor() const noexcept;
 
 private:
     void add_handler(std::string_view name, detail::procedure_handler &&handler);
+
+    void serve_stream(detail::any_stream stream);
 
     std::shared_ptr<detail::server_impl> impl_;
 };
@@ -165,6 +183,11 @@ void server::add_procedure(const procedure<Name, Result(Args...)> &proc, Handler
         // invalid_arguments before the handler runs.
         return detail::invoke<Result>(&handler, detail::convert_arguments<arguments>(params));
     });
+}
+
+template<async_stream Stream>
+void server::serve(Stream stream) {
+    serve_stream(detail::any_stream{std::move(stream)});
 }
 
 }   // namespace remote

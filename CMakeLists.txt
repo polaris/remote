@@ -51,6 +51,7 @@ add_library(remote
         src/client.cpp
         src/connection.cpp
         src/error.cpp
+        src/pipe.cpp
         src/protocol.cpp
         src/server.cpp)
 add_library(remote::remote ALIAS remote)

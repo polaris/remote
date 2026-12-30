@@ -5,6 +5,7 @@ add_executable(remote_tests
         test_error.cpp
         test_procedure.cpp
         test_protocol.cpp
+        test_transport.cpp
         test_unique_function.cpp)
 target_link_libraries(remote_tests PRIVATE remote::remote Catch2::Catch2WithMain remote_project_options)
 

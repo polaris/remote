@@ -13,10 +13,12 @@
 #include <boost/asio/strand.hpp>
 #include <boost/system/system_error.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -42,16 +44,18 @@ struct transparent_string_hash {
 
 class server_impl : public std::enable_shared_from_this<server_impl> {
 public:
-    server_impl(const boost::asio::any_io_executor &executor, const boost::asio::ip::tcp::endpoint &endpoint,
-                const options &opts)
-            : executor_{executor}
-            , options_{opts}
-            , acceptor_{boost::asio::make_strand(executor)} {
-        acceptor_.open(endpoint.protocol());
-        acceptor_.set_option(boost::asio::ip::tcp::acceptor::reuse_address{true});
-        acceptor_.bind(endpoint);
-        acceptor_.listen();
-        local_endpoint_ = acceptor_.local_endpoint();
+    server_impl(boost::asio::any_io_executor executor, const options &opts)
+            : executor_{std::move(executor)}
+            , options_{opts} {
+    }
+
+    void listen(const boost::asio::ip::tcp::endpoint &endpoint) {
+        auto &acceptor = acceptor_.emplace(boost::asio::make_strand(executor_));
+        acceptor.open(endpoint.protocol());
+        acceptor.set_option(boost::asio::ip::tcp::acceptor::reuse_address{true});
+        acceptor.bind(endpoint);
+        acceptor.listen();
+        local_endpoint_ = acceptor.local_endpoint();
     }
 
     void add_handler(std::string_view name, procedure_handler &&handler) {
@@ -65,59 +69,95 @@ public:
     }
 
     void start() {
-        if (std::exchange(started_, true)) {
+        if (started_.exchange(true)) {
             throw std::logic_error{"the server has already been started"};
         }
-        boost::asio::co_spawn(acceptor_.get_executor(), accept(shared_from_this()), boost::asio::detached);
+        if (acceptor_) {
+            boost::asio::co_spawn(acceptor_->get_executor(), accept(shared_from_this()), boost::asio::detached);
+        }
+    }
+
+    void serve(any_stream stream) {
+        if (!started_) {
+            throw std::logic_error{"the server must be started before it serves a stream"};
+        }
+        add_connection(std::move(stream));
     }
 
     void stop() {
-        boost::asio::dispatch(acceptor_.get_executor(), [self = shared_from_this()] {
-            boost::system::error_code ignored;
-            self->acceptor_.close(ignored);
-        });
+        if (acceptor_) {
+            boost::asio::dispatch(acceptor_->get_executor(), [self = shared_from_this()] {
+                boost::system::error_code ignored;
+                self->acceptor_->close(ignored);
+            });
+        }
         const std::scoped_lock lock{mutex_};
         stopped_ = true;
         for (const auto &[ptr, weak_conn] : connections_) {
             if (auto conn = weak_conn.lock()) {
-                boost::asio::dispatch(conn->executor(), [conn] { conn->close(); });
+                boost::asio::dispatch(conn->get_executor(), [conn] { conn->close(); });
             }
         }
     }
 
     const boost::asio::any_io_executor &executor() const noexcept { return executor_; }
 
-    const boost::asio::ip::tcp::endpoint &local_endpoint() const noexcept { return local_endpoint_; }
+    boost::asio::ip::tcp::endpoint local_endpoint() const {
+        if (!local_endpoint_) {
+            throw std::logic_error{"the server does not listen on a TCP endpoint"};
+        }
+        return *local_endpoint_;
+    }
 
 private:
     static boost::asio::awaitable<void> accept(std::shared_ptr<server_impl> self) {
-        while (self->acceptor_.is_open()) {
-            auto [ec, socket] = co_await self->acceptor_.async_accept(
-                    boost::asio::make_strand(self->executor_), boost::asio::as_tuple(boost::asio::deferred));
+        if (!self->acceptor_) {
+            co_return;
+        }
+        boost::asio::ip::tcp::acceptor &acceptor = *self->acceptor_;
+        while (acceptor.is_open()) {
+            auto [ec, socket] = co_await acceptor.async_accept(self->executor_, boost::asio::as_tuple(boost::asio::deferred));
             if (ec == boost::asio::error::operation_aborted) {
                 break;
             }
             if (ec) {
                 // Typically the process ran out of file descriptors. Back off instead of
                 // spinning until connections are closed.
-                boost::asio::steady_timer backoff{self->acceptor_.get_executor(), std::chrono::milliseconds{100}};
+                boost::asio::steady_timer backoff{acceptor.get_executor(), std::chrono::milliseconds{100}};
                 co_await backoff.async_wait(boost::asio::as_tuple(boost::asio::deferred));
                 continue;
             }
-            auto conn = std::make_shared<connection>(std::move(socket), self->options_);
-            {
-                const std::scoped_lock lock{self->mutex_};
-                if (self->stopped_) {
-                    conn->close();
-                    break;
-                }
-                self->connections_.emplace(conn.get(), conn);
+            // Requests and responses are small and latency-bound; do not let Nagle's algorithm
+            // hold them back. Failure is not fatal: it happens when the peer has already
+            // disconnected, which the first read reports.
+            boost::system::error_code ignored;
+            socket.set_option(boost::asio::ip::tcp::no_delay{true}, ignored);
+            if (!self->add_connection(any_stream{std::move(socket)})) {
+                break;
             }
-            boost::asio::co_spawn(conn->executor(), serve(self, conn), boost::asio::detached);
         }
     }
 
-    static boost::asio::awaitable<void> serve(std::shared_ptr<server_impl> self, std::shared_ptr<connection> conn) {
+    // Serves a connection on a strand of its own. Returns false, after closing the stream, if
+    // the server has been stopped.
+    bool add_connection(any_stream stream) {
+        auto conn = std::make_shared<connection>(std::move(stream), boost::asio::make_strand(executor_), options_);
+        {
+            const std::scoped_lock lock{mutex_};
+            if (stopped_) {
+                // No operation has been started on the connection, so it can be closed here,
+                // off its strand.
+                conn->close();
+                return false;
+            }
+            connections_.emplace(conn.get(), conn);
+        }
+        boost::asio::co_spawn(conn->get_executor(), serve_connection(shared_from_this(), conn), boost::asio::detached);
+        return true;
+    }
+
+    static boost::asio::awaitable<void> serve_connection(std::shared_ptr<server_impl> self,
+                                                         std::shared_ptr<connection> conn) {
         try {
             for (;;) {
                 msgpack::object_handle handle = co_await conn->receive();
@@ -126,10 +166,10 @@ private:
                     // Each request runs in its own coroutine, so a handler that waits does not
                     // hold up the requests behind it. Moving the handle moves only the pointer to
                     // its zone, so the views in the request stay valid.
-                    boost::asio::co_spawn(conn->executor(), handle_request(self, conn, *req, std::move(handle)),
+                    boost::asio::co_spawn(conn->get_executor(), handle_request(self, conn, *req, std::move(handle)),
                                           boost::asio::detached);
                 } else if (auto *notif = std::get_if<notification>(&msg)) {
-                    boost::asio::co_spawn(conn->executor(), handle_notification(self, *notif, std::move(handle)),
+                    boost::asio::co_spawn(conn->get_executor(), handle_notification(self, *notif, std::move(handle)),
                                           boost::asio::detached);
                 }
                 // Responses are ignored: the server never sends requests.
@@ -182,9 +222,9 @@ private:
 
     const boost::asio::any_io_executor executor_;
     const options options_;
-    boost::asio::ip::tcp::acceptor acceptor_;
-    boost::asio::ip::tcp::endpoint local_endpoint_;
-    bool started_ = false;
+    std::optional<boost::asio::ip::tcp::acceptor> acceptor_;
+    std::optional<boost::asio::ip::tcp::endpoint> local_endpoint_;
+    std::atomic<bool> started_{false};
 
     // Written before start() only, read concurrently afterwards.
     std::unordered_map<std::string, procedure_handler, transparent_string_hash, std::equal_to<>> handlers_;
@@ -197,7 +237,12 @@ private:
 }   // namespace detail
 
 server::server(const executor_type &executor, const boost::asio::ip::tcp::endpoint &endpoint, const options &opts)
-        : impl_{std::make_shared<detail::server_impl>(executor, endpoint, opts)} {
+        : impl_{std::make_shared<detail::server_impl>(executor, opts)} {
+    impl_->listen(endpoint);
+}
+
+server::server(const executor_type &executor, const options &opts)
+        : impl_{std::make_shared<detail::server_impl>(executor, opts)} {
 }
 
 server::~server() {
@@ -227,6 +272,10 @@ server::executor_type server::get_executor() const noexcept {
 
 void server::add_handler(std::string_view name, detail::procedure_handler &&handler) {
     impl_->add_handler(name, std::move(handler));
+}
+
+void server::serve_stream(detail::any_stream stream) {
+    impl_->serve(std::move(stream));
 }
 
 }   // namespace remote

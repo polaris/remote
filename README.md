@@ -24,6 +24,7 @@ int sum = co_await client.async_call(add(1, 2));
 - **Asio-native API.** Every asynchronous operation takes a completion token, so you can use `co_await`, futures, or callbacks. The API supports per-operation cancellation, including timeouts with `||`.
 - **Asynchronous handlers.** A server handler can return `boost::asio::awaitable<T>` and wait on I/O itself. Requests on one connection run concurrently, and their responses go out as each handler finishes.
 - **Pipelining.** Many calls can be in flight on one connection at the same time.
+- **Any byte stream.** TCP out of the box; Unix domain sockets, TLS streams and in-memory pipes through `server::serve` and `client::attach`.
 - **Interoperable.** The wire format is plain msgpack-rpc, so implementations in other languages can talk to it.
 - **Robust against bad input.** A malformed or oversized message closes only the offending connection.
 
@@ -122,6 +123,35 @@ server.add_procedure(delayed_echo, [](std::string text) -> boost::asio::awaitabl
 });
 ```
 
+## Transports
+
+A server given an endpoint listens on TCP, and `client::async_connect` connects over TCP. Any other connected byte stream works as well: pass it to `server::serve` or `client::attach`. A stream qualifies if it satisfies the `remote::async_stream` concept: it reads and writes like Asio's AsyncReadStream and AsyncWriteStream, can be moved, and can be closed.
+
+```cpp
+// Unix domain sockets: accept with your own acceptor, then hand each socket over.
+using boost::asio::local::stream_protocol;
+
+remote::server server{io.get_executor()};   // no TCP endpoint
+server.add_procedure(add, [](int a, int b) { return a + b; });
+server.start();
+
+stream_protocol::acceptor acceptor{io, stream_protocol::endpoint{"/tmp/example.sock"}};
+acceptor.async_accept([&](boost::system::error_code ec, stream_protocol::socket socket) {
+    if (!ec) {
+        server.serve(std::move(socket));
+    }
+});
+
+stream_protocol::socket socket{io};
+socket.connect(stream_protocol::endpoint{"/tmp/example.sock"});
+client.attach(std::move(socket));
+```
+
+- **TLS.** Do the handshake on a `boost::asio::ssl::stream<boost::asio::ip::tcp::socket>` yourself, then pass the stream on. remote closes it by closing the socket, without a TLS shutdown.
+- **In-memory pipes.** `remote::make_pipe(executor)` returns the two ends of a byte stream that never leaves the process: for tests, or for a client and a server in the same program.
+
+Whatever executor a stream uses, each connection runs on a strand of its own.
+
 ## Errors
 
 Failures are thrown as `boost::system::system_error`. The error code tells you what went wrong:
@@ -158,7 +188,7 @@ msgpack allocates storage for the elements of an array or map when it reads its 
 
 ## Wire protocol
 
-Messages are [msgpack-rpc](https://github.com/msgpack-rpc/msgpack-rpc/blob/master/spec.md) over TCP:
+Messages are [msgpack-rpc](https://github.com/msgpack-rpc/msgpack-rpc/blob/master/spec.md) over TCP or any other byte stream:
 
 ```
 request       [0, msgid, method, params]
@@ -269,7 +299,6 @@ The tour is also available as a [CodeTour](https://marketplace.visualstudio.com/
 ## Limitations
 
 - No backpressure: a peer that sends requests faster than it reads responses makes the server buffer them.
-- No TLS.
 - The client ignores requests and notifications sent by the server.
 
 ## License

@@ -2,6 +2,7 @@
 
 #include <remote/error.h>
 
+#include <boost/asio/bind_executor.hpp>
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/deferred.hpp>
 #include <boost/asio/write.hpp>
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <span>
+#include <utility>
 
 namespace remote::detail {
 
@@ -57,15 +59,11 @@ msgpack::unpack_limit limits_for(const options &opts) {
 
 }   // namespace
 
-connection::connection(boost::asio::ip::tcp::socket socket, const options &opts)
-        : socket_{std::move(socket)}
+connection::connection(any_stream stream, boost::asio::any_io_executor strand, const options &opts)
+        : stream_{std::move(stream)}
+        , strand_{std::move(strand)}
         , max_message_size_{opts.max_message_size}
         , unpacker_{&reference_large_payloads, nullptr, MSGPACK_UNPACKER_INIT_BUFFER_SIZE, limits_for(opts)} {
-    // Requests and responses are small and latency-bound; do not let Nagle's algorithm hold
-    // them back. Failure is not fatal: it happens when the peer has already disconnected,
-    // which the first read reports.
-    boost::system::error_code ignored;
-    socket_.set_option(boost::asio::ip::tcp::no_delay{true}, ignored);
 }
 
 boost::asio::awaitable<msgpack::object_handle> connection::receive() {
@@ -94,14 +92,15 @@ boost::asio::awaitable<msgpack::object_handle> connection::receive() {
             co_return message;
         }
         unpacker_.reserve_buffer(read_size);
-        const std::size_t bytes_read = co_await socket_.async_read_some(
+        // The read completes on the strand, where the coroutine that awaits it runs.
+        const std::size_t bytes_read = co_await stream_.async_read_some(
                 boost::asio::buffer(unpacker_.buffer(), unpacker_.buffer_capacity()), boost::asio::deferred);
         unpacker_.buffer_consumed(bytes_read);
     }
 }
 
 void connection::send(outgoing_message message) {
-    if (!socket_.is_open()) {
+    if (!open_) {
         return;
     }
     queue_.push_back(std::move(message));
@@ -123,11 +122,13 @@ void connection::write_queued() {
         }
     }
     // A span, because async_write copies the buffer sequence it is given; buffers_ itself does
-    // not change while the write is in flight.
-    boost::asio::async_write(socket_, std::span<const boost::asio::const_buffer>{buffers_},
-                             [self = shared_from_this()](const boost::system::error_code &ec, std::size_t /*bytes*/) {
+    // not change while the write is in flight. The completion runs on the strand, whatever the
+    // stream's own executor is.
+    boost::asio::async_write(stream_, std::span<const boost::asio::const_buffer>{buffers_},
+                             boost::asio::bind_executor(strand_, [self = shared_from_this()](
+                                     const boost::system::error_code &ec, std::size_t /*bytes*/) {
                                  self->written(ec);
-                             });
+                             }));
 }
 
 void connection::written(const boost::system::error_code &ec) {
@@ -143,9 +144,10 @@ void connection::written(const boost::system::error_code &ec) {
 }
 
 void connection::close() {
-    boost::system::error_code ignored;
-    socket_.shutdown(boost::asio::ip::tcp::socket::shutdown_both, ignored);
-    socket_.close(ignored);
+    if (std::exchange(open_, false)) {
+        // Pending reads and writes complete with an error.
+        stream_.close();
+    }
 }
 
 }   // namespace remote::detail

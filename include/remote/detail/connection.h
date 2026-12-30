@@ -1,12 +1,13 @@
 #ifndef REMOTE_DETAIL_CONNECTION_H
 #define REMOTE_DETAIL_CONNECTION_H
 
+#include "any_stream.h"
 #include "protocol.h"
 #include "../options.h"
 
+#include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/buffer.hpp>
-#include <boost/asio/ip/tcp.hpp>
 
 #include <msgpack.hpp>
 
@@ -16,17 +17,19 @@
 
 namespace remote::detail {
 
-/// A TCP stream of msgpack messages.
+/// A stream of msgpack messages over any connected byte stream.
 ///
-/// Not thread-safe: all member functions must be called on the socket's executor, which is
-/// expected to be a strand. Writes are queued: while one write is in flight, further messages
-/// wait, and then all of them go out together, in one write of many buffers.
+/// Not thread-safe: all member functions must be called on the strand given to the
+/// constructor, which need not be the stream's own executor. Writes are queued: while one
+/// write is in flight, further messages wait, and then all of them go out together, in one
+/// write of many buffers.
 class connection : public std::enable_shared_from_this<connection> {
 public:
-    connection(boost::asio::ip::tcp::socket socket, const options &opts);
+    connection(any_stream stream, boost::asio::any_io_executor strand, const options &opts);
 
     /// Waits for the next complete message. Throws boost::system::system_error when the
-    /// connection fails or the peer violates the protocol.
+    /// connection fails or the peer violates the protocol. Must be awaited by a coroutine that
+    /// runs on the strand.
     boost::asio::awaitable<msgpack::object_handle> receive();
 
     /// Queues a message for sending. Messages sent on a closed connection are dropped.
@@ -34,16 +37,19 @@ public:
 
     void close();
 
-    bool is_open() const { return socket_.is_open(); }
+    bool is_open() const noexcept { return open_; }
 
-    boost::asio::any_io_executor executor() { return socket_.get_executor(); }
+    const boost::asio::any_io_executor &get_executor() const noexcept { return strand_; }
 
 private:
     void write_queued();
 
     void written(const boost::system::error_code &ec);
 
-    boost::asio::ip::tcp::socket socket_;
+    any_stream stream_;
+    const boost::asio::any_io_executor strand_;
+    bool open_ = true;
+
     const std::size_t max_message_size_;
     std::size_t message_size_ = 0;
     msgpack::unpacker unpacker_;

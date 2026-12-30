@@ -1,0 +1,206 @@
+#include <remote/remote.h>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <boost/asio/as_tuple.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/buffer.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/experimental/awaitable_operators.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/local/stream_protocol.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/read.hpp>
+#include <boost/asio/this_coro.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#include <boost/asio/write.hpp>
+
+#include <chrono>
+#include <cstddef>
+#include <exception>
+#include <filesystem>
+#include <optional>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace asio = boost::asio;
+using namespace asio::experimental::awaitable_operators;
+using namespace std::chrono_literals;
+
+namespace {
+
+inline constexpr remote::procedure<"add", int(int, int)> add;
+inline constexpr remote::procedure<"echo", std::string(const std::string &)> echo;
+
+// Every stream that the documentation promises to support.
+static_assert(remote::async_stream<asio::ip::tcp::socket>);
+static_assert(remote::async_stream<remote::pipe_stream>);
+#ifdef BOOST_ASIO_HAS_LOCAL_SOCKETS
+static_assert(remote::async_stream<asio::local::stream_protocol::socket>);
+#endif
+static_assert(!remote::async_stream<int>);
+static_assert(!remote::async_stream<asio::ip::tcp::acceptor>);
+
+void add_procedures(remote::server &server) {
+    server.add_procedure(add, [](int a, int b) { return a + b; });
+    server.add_procedure(echo, [](const std::string &s) { return s; });
+}
+
+// Runs the io_context until the coroutine completes, and returns its result. Fails the test
+// instead of hanging if the coroutine takes too long.
+template<typename T>
+T run(asio::io_context &io, asio::awaitable<T> task) {
+    std::optional<T> result;
+    std::exception_ptr error;
+    asio::co_spawn(io, std::move(task), [&](const std::exception_ptr &ex, std::optional<T> value) {
+        error = ex;
+        result = std::move(value);
+        io.stop();
+    });
+    io.restart();
+    io.run_for(10s);
+    if (error) {
+        std::rethrow_exception(error);
+    }
+    if (!result) {
+        throw std::runtime_error{"the test did not finish in time"};
+    }
+    return std::move(*result);
+}
+
+}   // namespace
+
+TEST_CASE("pipes carry bytes in both directions", "[transport]") {
+    asio::io_context io;
+    auto [a, b] = remote::make_pipe(io.get_executor());
+
+    const auto received = run(io, [](remote::pipe_stream from, remote::pipe_stream to) -> asio::awaitable<std::string> {
+        co_await asio::async_write(from, asio::buffer(std::string_view{"ping"}), asio::use_awaitable);
+        std::string in(4, '\0');
+        co_await asio::async_read(to, asio::buffer(in), asio::use_awaitable);
+        co_await asio::async_write(to, asio::buffer(std::string_view{"pong"}), asio::use_awaitable);
+        std::string back(4, '\0');
+        co_await asio::async_read(from, asio::buffer(back), asio::use_awaitable);
+        co_return in + back;
+    }(std::move(a), std::move(b)));
+    CHECK(received == "pingpong");
+}
+
+TEST_CASE("a full pipe makes the writer wait for the reader", "[transport]") {
+    asio::io_context io;
+    auto [a, b] = remote::make_pipe(io.get_executor(), 4);
+
+    const auto received = run(io, [](remote::pipe_stream from, remote::pipe_stream to) -> asio::awaitable<std::string> {
+        // Takes four bytes at most; the next write waits until the reader makes room.
+        const std::size_t first = co_await from.async_write_some(asio::buffer(std::string_view{"abcdefgh"}),
+                                                                 asio::use_awaitable);
+        CHECK(first == 4);
+        std::string in(8, '\0');
+        co_await (asio::async_write(from, asio::buffer(std::string_view{"efgh"}), asio::use_awaitable)
+                  && asio::async_read(to, asio::buffer(in), asio::use_awaitable));
+        co_return in;
+    }(std::move(a), std::move(b)));
+    CHECK(received == "abcdefgh");
+}
+
+TEST_CASE("closing one end of a pipe ends the stream at the other", "[transport]") {
+    asio::io_context io;
+    auto [a, b] = remote::make_pipe(io.get_executor());
+
+    const auto results = run(io, [](remote::pipe_stream closing, remote::pipe_stream other)
+                                     -> asio::awaitable<std::pair<boost::system::error_code, boost::system::error_code>> {
+        co_await asio::async_write(closing, asio::buffer(std::string_view{"last"}), asio::use_awaitable);
+        closing.close();
+
+        // The bytes written before closing can still be read, then the stream ends.
+        std::string in(4, '\0');
+        co_await asio::async_read(other, asio::buffer(in), asio::use_awaitable);
+        CHECK(in == "last");
+        auto [read_error, read_bytes] = co_await other.async_read_some(asio::buffer(in), asio::as_tuple(asio::use_awaitable));
+        auto [write_error, write_bytes] = co_await other.async_write_some(asio::buffer(in), asio::as_tuple(asio::use_awaitable));
+        co_return std::pair{read_error, write_error};
+    }(std::move(a), std::move(b)));
+    CHECK(results.first == asio::error::eof);
+    CHECK(results.second == asio::error::broken_pipe);
+}
+
+TEST_CASE("waiting pipe operations can be cancelled", "[transport]") {
+    asio::io_context io;
+    auto [a, b] = remote::make_pipe(io.get_executor());
+
+    const auto result = run(io, [](remote::pipe_stream end) -> asio::awaitable<boost::system::error_code> {
+        asio::cancellation_signal signal;
+        std::string in(4, '\0');
+        auto read = end.async_read_some(asio::buffer(in),
+                                        asio::bind_cancellation_slot(signal.slot(), asio::as_tuple(asio::use_awaitable)));
+        // Nothing is written, so the read waits until it is cancelled.
+        asio::post(co_await asio::this_coro::executor, [&signal] { signal.emit(asio::cancellation_type::terminal); });
+        auto [ec, bytes] = co_await std::move(read);
+        co_return ec;
+    }(std::move(a)));
+    CHECK(result == asio::error::operation_aborted);
+}
+
+TEST_CASE("clients and servers talk over a pipe", "[transport]") {
+    asio::io_context io;
+    remote::server server{io.get_executor()};
+    add_procedures(server);
+    server.start();
+
+    remote::client client{io.get_executor()};
+    auto [client_end, server_end] = remote::make_pipe(io.get_executor());
+    server.serve(std::move(server_end));
+    client.attach(std::move(client_end));
+
+    CHECK(run(io, client.async_call(add(1, 2), asio::use_awaitable)) == 3);
+
+    // Larger than the pipe's capacity, so that both directions fill up and wait.
+    const std::string large(200'000, 'x');
+    CHECK(run(io, client.async_call(echo(large), asio::use_awaitable)) == large);
+}
+
+#ifdef BOOST_ASIO_HAS_LOCAL_SOCKETS
+TEST_CASE("clients and servers talk over Unix domain sockets", "[transport]") {
+    using protocol = asio::local::stream_protocol;
+    const auto path = std::filesystem::temp_directory_path()
+                      / ("remote-test-" + std::to_string(std::random_device{}()) + ".sock");
+    std::filesystem::remove(path);
+
+    asio::io_context io;
+    remote::server server{io.get_executor()};
+    add_procedures(server);
+    server.start();
+
+    protocol::acceptor acceptor{io, protocol::endpoint{path.string()}};
+    acceptor.async_accept([&server](const boost::system::error_code &ec, protocol::socket socket) {
+        if (!ec) {
+            server.serve(std::move(socket));
+        }
+    });
+
+    // A Unix domain socket connects as soon as the acceptor listens, before it accepts.
+    protocol::socket socket{io};
+    socket.connect(protocol::endpoint{path.string()});
+    remote::client client{io.get_executor()};
+    client.attach(std::move(socket));
+
+    CHECK(run(io, client.async_call(add(20, 22), asio::use_awaitable)) == 42);
+
+    acceptor.close();
+    std::filesystem::remove(path);
+}
+#endif
+
+TEST_CASE("a server without an endpoint serves only the streams it is given", "[transport]") {
+    asio::io_context io;
+    remote::server server{io.get_executor()};
+    add_procedures(server);
+
+    CHECK_THROWS_AS(server.local_endpoint(), std::logic_error);
+    auto [client_end, server_end] = remote::make_pipe(io.get_executor());
+    CHECK_THROWS_AS(server.serve(std::move(server_end)), std::logic_error);
+}

@@ -4,7 +4,9 @@
 #include "client.h"
 #include "error.h"
 #include "options.h"
+#include "pipe.h"
 #include "procedure.h"
 #include "server.h"
+#include "transport.h"
 
 #endif //REMOTE_REMOTE_H
