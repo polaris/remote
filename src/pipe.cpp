@@ -5,7 +5,10 @@
 #include <boost/asio/bind_executor.hpp>
 #include <boost/asio/cancellation_type.hpp>
 #include <boost/asio/error.hpp>
+#include <boost/asio/execution/context.hpp>
+#include <boost/asio/execution_context.hpp>
 #include <boost/asio/post.hpp>
+#include <boost/asio/query.hpp>
 
 #include <algorithm>
 #include <cstring>
@@ -13,6 +16,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace remote {
@@ -65,14 +69,57 @@ void deliver(const boost::asio::any_io_executor &pipe_executor, completion c) {
     }));
 }
 
+// Destroys the operations that wait on the pipes of an execution context when the context shuts
+// down, as Asio does with the operations of its own I/O objects. A pipe keeps its waiting
+// operations itself, and an operation may own the stream it waits on, as the reader of a
+// connection does. Without this service, the two would keep each other alive once the context
+// is gone, and leak.
+class pipe_service final : public boost::asio::execution_context::service {
+public:
+    // The key that boost::asio::use_service() finds the service by. Its constructor does not
+    // throw, though it is not declared noexcept.
+    // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables, bugprone-throwing-static-initialization)
+    static inline boost::asio::execution_context::id id;
+
+    explicit pipe_service(boost::asio::execution_context &context)
+            : boost::asio::execution_context::service{context} {
+    }
+
+    void add(pipe_state &state) {
+        const std::scoped_lock lock{mutex_};
+        pipes_.insert(&state);
+    }
+
+    void remove(pipe_state &state) {
+        const std::scoped_lock lock{mutex_};
+        pipes_.erase(&state);
+    }
+
+private:
+    void shutdown() override;
+
+    std::mutex mutex_;
+    std::unordered_set<pipe_state *> pipes_;
+};
+
 }   // namespace
 
 class pipe_state : public std::enable_shared_from_this<pipe_state> {
 public:
     pipe_state(boost::asio::any_io_executor executor, std::size_t capacity)
             : executor_{std::move(executor)}
+            , service_{&boost::asio::use_service<pipe_service>(
+                      boost::asio::query(executor_, boost::asio::execution::context))}
             , capacity_{std::max<std::size_t>(capacity, 1)} {
+        service_->add(*this);
     }
+
+    pipe_state(const pipe_state &) = delete;
+    pipe_state &operator=(const pipe_state &) = delete;
+    pipe_state(pipe_state &&) = delete;
+    pipe_state &operator=(pipe_state &&) = delete;
+
+    ~pipe_state() { service_->remove(*this); }
 
     void read(int side, const handler_executor_type &executor, boost::asio::mutable_buffer buffer,
               handler_type handler) {
@@ -80,7 +127,9 @@ public:
         {
             const std::scoped_lock lock{mutex_};
             channel &in = incoming(side);
-            if (closed(side)) {
+            if (abandoned_) {
+                done.push_back(complete_with(std::move(handler), executor, boost::asio::error::operation_aborted));
+            } else if (closed(side)) {
                 done.push_back(complete_with(std::move(handler), executor, boost::asio::error::bad_descriptor));
             } else if (buffer.size() == 0) {
                 done.push_back(complete_with(std::move(handler), executor, {}));
@@ -109,7 +158,9 @@ public:
             const std::scoped_lock lock{mutex_};
             channel &out = outgoing(side);
             const bool empty = std::ranges::all_of(buffers, [](const boost::asio::const_buffer &b) { return b.size() == 0; });
-            if (closed(side)) {
+            if (abandoned_) {
+                done.push_back(complete_with(std::move(handler), executor, boost::asio::error::operation_aborted));
+            } else if (closed(side)) {
                 done.push_back(complete_with(std::move(handler), executor, boost::asio::error::bad_descriptor));
             } else if (out.reader_closed) {
                 done.push_back(complete_with(std::move(handler), executor, boost::asio::error::broken_pipe));
@@ -164,6 +215,26 @@ public:
     bool is_open(int side) {
         const std::scoped_lock lock{mutex_};
         return !closed(side);
+    }
+
+    /// The execution context shuts down: destroys the waiting operations without calling their
+    /// handlers, which the context could not run anymore, and fails the operations that start
+    /// later.
+    void abandon() {
+        std::optional<pending_read> first_reader;
+        std::optional<pending_read> second_reader;
+        std::optional<pending_write> first_writer;
+        std::optional<pending_write> second_writer;
+        {
+            const std::scoped_lock lock{mutex_};
+            abandoned_ = true;
+            first_reader.swap(first_to_second_.reader);
+            second_reader.swap(second_to_first_.reader);
+            first_writer.swap(first_to_second_.writer);
+            second_writer.swap(second_to_first_.writer);
+        }
+        // Destroyed here, after unlocking: destroying a handler may close an end of this pipe,
+        // which locks the state.
     }
 
 private:
@@ -270,13 +341,34 @@ private:
     }
 
     const boost::asio::any_io_executor executor_;
+    pipe_service *const service_;
     std::mutex mutex_;
     channel first_to_second_;
     channel second_to_first_;
     bool first_closed_ = false;
     bool second_closed_ = false;
+    bool abandoned_ = false;
     const std::size_t capacity_;
 };
+
+void pipe_service::shutdown() {
+    // The pipes are collected first, and abandoned after unlocking: abandoning one may destroy
+    // pipes, which then remove themselves.
+    std::vector<std::shared_ptr<pipe_state>> pipes;
+    {
+        const std::scoped_lock lock{mutex_};
+        pipes.reserve(pipes_.size());
+        for (pipe_state *state : pipes_) {
+            // Empty for a pipe whose last owner is destroying it right now.
+            if (auto pipe = state->weak_from_this().lock()) {
+                pipes.push_back(std::move(pipe));
+            }
+        }
+    }
+    for (const auto &pipe : pipes) {
+        pipe->abandon();
+    }
+}
 
 }   // namespace detail
 

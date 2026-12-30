@@ -41,6 +41,10 @@ class pipe_state;
 /// time, like a socket. Reads and writes support per-operation cancellation. While an operation
 /// waits, it counts as outstanding work of its handler's executor, so that io_context::run()
 /// does not return.
+///
+/// Like Asio's own I/O objects, both ends must be destroyed before the execution context of the
+/// executor given to make_pipe(). When that context shuts down, the operations that still wait
+/// are destroyed without calling their handlers.
 class pipe_stream {
 public:
     using executor_type = boost::asio::any_io_executor;

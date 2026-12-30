@@ -20,6 +20,7 @@
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/write.hpp>
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <exception>
@@ -200,6 +201,31 @@ TEST_CASE("waiting pipe operations can be cancelled", "[transport]") {
         co_return ec;
     }(std::move(a)));
     CHECK(result == asio::error::operation_aborted);
+}
+
+TEST_CASE("operations that wait on a pipe are destroyed with the execution context", "[transport]") {
+    std::array<char, 1> first_byte{};
+    std::array<char, 1> second_byte{};
+    std::weak_ptr<remote::pipe_stream> first_alive;
+    std::weak_ptr<remote::pipe_stream> second_alive;
+    {
+        asio::io_context io;
+        auto [first_end, second_end] = remote::make_pipe(io.get_executor());
+        auto first = std::make_shared<remote::pipe_stream>(std::move(first_end));
+        auto second = std::make_shared<remote::pipe_stream>(std::move(second_end));
+        first_alive = first;
+        second_alive = second;
+        // Each coroutine owns the end that it reads from, as the reader of a connection owns the
+        // connection: only destroying the operation that waits frees the end.
+        const auto read = [](std::shared_ptr<remote::pipe_stream> end, char *byte) -> asio::awaitable<void> {
+            co_await end->async_read_some(asio::buffer(byte, 1), asio::use_awaitable);
+        };
+        asio::co_spawn(io, read(std::move(first), first_byte.data()), asio::detached);
+        asio::co_spawn(io, read(std::move(second), second_byte.data()), asio::detached);
+        io.poll();   // both reads wait now
+    }
+    CHECK(first_alive.expired());
+    CHECK(second_alive.expired());
 }
 
 TEST_CASE("clients and servers talk over a pipe", "[transport]") {
