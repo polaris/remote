@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -79,6 +80,7 @@ inline constexpr remote::procedure<std::optional<std::string>(int)> lookup{"look
 inline constexpr remote::procedure<int(std::string)> fail{"fail"};
 inline constexpr remote::procedure<int(int)> delay{"delay"};
 inline constexpr remote::procedure<void(int)> record{"record"};
+inline constexpr remote::procedure<std::vector<int>(int)> range{"range"};
 inline constexpr remote::procedure<append_entries_response(append_entries_request)> append_entries{"append_entries"};
 
 }   // namespace api
@@ -109,6 +111,11 @@ struct fixture {
             co_return milliseconds;
         });
         server.add_procedure(api::record, [this](int value) { recorded.push_back(value); });
+        server.add_procedure(api::range, [](int n) {
+            std::vector<int> values(static_cast<std::size_t>(n));
+            std::iota(values.begin(), values.end(), 0);
+            return values;
+        });
         server.add_procedure(api::append_entries, [](const api::append_entries_request &req) {
             return api::append_entries_response{.term = req.term, .success = req.entries.size() == 2};
         });
@@ -447,10 +454,19 @@ TEST_CASE("servers close connections that send arrays with more than max_element
     // Four elements are allowed: the request parses and reaches the method lookup.
     CHECK(error_of([&] { f.run(f.client.async_call(sum({1, 2, 3, 4}), asio::use_awaitable)); })
           == remote::error::unknown_procedure);
-    // Five are not: the server closes the connection without a response.
+    // Five are not: the server closes the connection without a response, so the caller sees the
+    // connection end, as for any closed connection.
     const auto ec = error_of([&] { f.run(f.client.async_call(sum({1, 2, 3, 4, 5}), asio::use_awaitable)); });
-    CHECK(ec);
-    CHECK(ec != remote::error::unknown_procedure);
+    CHECK((ec == asio::error::eof || ec == asio::error::connection_reset));
+}
+
+TEST_CASE("max_elements below the size of a message is treated as 4", "[client][server]") {
+    // A request and a response are arrays of 4. Without the lower bound, no message would parse.
+    const remote::options tiny{.max_elements = 0};
+    fixture f{tiny, tiny};
+    f.connect();
+
+    CHECK(f.run(f.client.async_call(api::add(2, 3), asio::use_awaitable)) == 5);
 }
 
 TEST_CASE("clients reject oversized responses", "[client]") {
@@ -458,6 +474,15 @@ TEST_CASE("clients reject oversized responses", "[client]") {
     f.connect();
 
     CHECK(error_of([&] { f.run(f.client.async_call(api::echo(std::string(4096, 'x')), asio::use_awaitable)); })
+          == remote::error::message_too_large);
+}
+
+TEST_CASE("clients reject responses with more elements than max_elements", "[client]") {
+    fixture f{remote::options{}, remote::options{.max_elements = 4}};
+    f.connect();
+
+    CHECK(f.run(f.client.async_call(api::range(4), asio::use_awaitable)) == std::vector{0, 1, 2, 3});
+    CHECK(error_of([&] { f.run(f.client.async_call(api::range(5), asio::use_awaitable)); })
           == remote::error::message_too_large);
 }
 
