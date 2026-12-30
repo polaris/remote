@@ -536,7 +536,9 @@ TEST_CASE_METHOD(fixture, "clients connect by host name and service", "[client]"
 TEST_CASE_METHOD(fixture, "unknown procedures are reported", "[server]") {
     connect();
 
-    constexpr remote::procedure<"missing", void()> missing;
+    // Static, so that the lambda below can use it without capturing it: MSVC does not let a
+    // lambda use a local constexpr object that it has not captured.
+    static constexpr remote::procedure<"missing", void()> missing;
     CHECK(error_of([&] { run(client.async_call(missing(), asio::use_awaitable)); }) == remote::error::unknown_procedure);
 }
 
@@ -544,12 +546,12 @@ TEST_CASE_METHOD(fixture, "arguments that do not match the handler are reported"
     connect();
 
     SECTION("wrong type") {
-        constexpr remote::procedure<"add", int(std::string, std::string)> add_strings;
+        static constexpr remote::procedure<"add", int(std::string, std::string)> add_strings;
         CHECK(error_of([&] { run(client.async_call(add_strings("a", "b"), asio::use_awaitable)); })
               == remote::error::invalid_arguments);
     }
     SECTION("wrong number of arguments") {
-        constexpr remote::procedure<"add", int(int, int, int)> add_three;
+        static constexpr remote::procedure<"add", int(int, int, int)> add_three;
         CHECK(error_of([&] { run(client.async_call(add_three(1, 2, 3), asio::use_awaitable)); })
               == remote::error::invalid_arguments);
     }
@@ -558,7 +560,7 @@ TEST_CASE_METHOD(fixture, "arguments that do not match the handler are reported"
 TEST_CASE_METHOD(fixture, "results that do not match the declared type are reported", "[client]") {
     connect();
 
-    constexpr remote::procedure<"add", std::string(int, int)> add_as_string;
+    static constexpr remote::procedure<"add", std::string(int, int)> add_as_string;
     CHECK(error_of([&] { run(client.async_call(add_as_string(1, 2), asio::use_awaitable)); })
           == remote::error::invalid_result);
 }
@@ -727,7 +729,7 @@ TEST_CASE("servers close connections that send values nested deeper than the dep
 TEST_CASE("servers close connections that send arrays with more than max_elements", "[server]") {
     fixture f{remote::options{.max_elements = 4}};
     f.connect();
-    constexpr remote::procedure<"sum", void(std::vector<int>)> sum;
+    static constexpr remote::procedure<"sum", void(std::vector<int>)> sum;
 
     // Four elements are allowed: the request parses and reaches the method lookup.
     CHECK(error_of([&] { f.run(f.client.async_call(sum({1, 2, 3, 4}), asio::use_awaitable)); })
