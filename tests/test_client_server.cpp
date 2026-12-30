@@ -461,6 +461,21 @@ TEST_CASE("clients reject oversized responses", "[client]") {
           == remote::error::message_too_large);
 }
 
+TEST_CASE_METHOD(fixture, "values above the reference threshold survive later reads", "[client][server]") {
+    connect();
+
+    // Values of at least 64 KiB refer to the read buffer instead of being copied. A second call
+    // makes the connection read again while the first value's buffer may still be referenced.
+    const std::string large(std::size_t{64} * 1024, 'a');
+    const std::string small(100, 'b');
+    const auto [first, second] = run([&]() -> asio::awaitable<std::tuple<std::string, std::string>> {
+        co_return co_await (client.async_call(api::echo(large), asio::use_awaitable)
+                            && client.async_call(api::echo(small), asio::use_awaitable));
+    }());
+    CHECK(first == large);
+    CHECK(second == small);
+}
+
 TEST_CASE_METHOD(fixture, "late responses to cancelled calls are discarded", "[client]") {
     connect();
 

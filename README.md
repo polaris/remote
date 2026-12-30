@@ -247,6 +247,7 @@ target_link_libraries(app PRIVATE remote::remote)
 - **Write queue.** Outgoing messages are queued, and only one `async_write` per socket is in flight at a time. A message stays queued until its write completes.
 - **Coroutines throughout.** The accept loop, connection read loops and each request are coroutines. A pending call waits on a timer that the response reader cancels, which also gives per-operation cancellation for free.
 - **Eager serialization.** `add(1, 2)` serializes the arguments immediately, so the argument never need to outlive an asynchronous call.
+- **Large values stay in the read buffer.** Strings, binaries and extension values of 64 KiB or more refer to the buffer they were read into; smaller ones are copied. A small value therefore never keeps a whole read buffer alive while its request is being handled.
 
 ## Limitations
 

@@ -23,11 +23,18 @@ constexpr std::size_t max_depth = 32;
 // limit would reject every request and response.
 constexpr std::size_t min_elements = 4;
 
-// Lets strings, bins and exts refer to the read buffer instead of copying them into the zone,
-// as msgpack's default reference function does; that function is private, so it cannot be
-// passed explicitly. The zone keeps the buffer alive for as long as the message is.
-bool reference_payloads(msgpack::type::object_type /*type*/, std::size_t /*size*/, void * /*user_data*/) {
-    return true;
+// Decides, for each str, bin and ext value, whether it refers to the read buffer or is copied
+// into the zone. A value that refers to the buffer keeps the whole buffer alive for as long as
+// its message is, and a server keeps every in-flight request alive until its handler finishes.
+// If small values referred to the buffer, a request of a few bytes could pin a 64 KiB buffer.
+// Only values at least as large as a read are referenced, so that the pinned buffer is at most
+// a small multiple of the value. Smaller values are copied, which is cheap: converting them to
+// the handler's argument types copies them again anyway.
+//
+// Note that msgpack checks the str, bin and ext limits of unpack_limit only for copied values.
+// receive() counts the bytes of every message, which bounds referenced values as well.
+bool reference_large_payloads(msgpack::type::object_type /*type*/, std::size_t size, void * /*user_data*/) {
+    return size >= read_size;
 }
 
 // msgpack allocates storage for the elements of an array or map when it reads the header,
@@ -52,7 +59,7 @@ msgpack::unpack_limit limits_for(const options &opts) {
 connection::connection(boost::asio::ip::tcp::socket socket, const options &opts)
         : socket_{std::move(socket)}
         , max_message_size_{opts.max_message_size}
-        , unpacker_{&reference_payloads, nullptr, MSGPACK_UNPACKER_INIT_BUFFER_SIZE, limits_for(opts)} {
+        , unpacker_{&reference_large_payloads, nullptr, MSGPACK_UNPACKER_INIT_BUFFER_SIZE, limits_for(opts)} {
     // Requests and responses are small and latency-bound; do not let Nagle's algorithm hold
     // them back. Failure is not fatal: it happens when the peer has already disconnected,
     // which the first read reports.
