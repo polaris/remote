@@ -51,7 +51,7 @@ Dieses Kapitel sammelt zum Nachschlagen, was die übrigen Kapitel ausführlich e
 
 == Funde
 
-Die Funde stammen aus Reviews des Codes, die meisten aus dem Lernleitfaden „remote, Inside Out“ zum Stand 79abf9f, einige aus der Arbeit an Version 0.3.0 und an diesem Handbuch. *Behoben* heißt, eine Änderung beseitigt die Ursache. *Dokumentiert* heißt, das Verhalten ist beabsichtigt oder unschädlich und jetzt beschrieben. *Offen* heißt, es gibt noch keine Änderung.
+Die Funde stammen aus Reviews des Codes, die meisten aus dem Lernleitfaden „remote, Inside Out“ zum Stand 619a02d, einige aus der Arbeit an Version 0.3.0 und an diesem Handbuch. *Behoben* heißt, eine Änderung beseitigt die Ursache. *Dokumentiert* heißt, das Verhalten ist beabsichtigt oder unschädlich und jetzt beschrieben. *Offen* heißt, es gibt noch keine Änderung.
 
 #figure(
   table(
