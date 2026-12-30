@@ -34,7 +34,7 @@ public:
 
     /// Queues a message for sending. Messages sent on a closed or closing connection are
     /// dropped.
-    void send(outgoing_message message);
+    void send(outgoing_message outgoing);
 
     /// Closes the connection right away. A write in flight fails, and queued messages are
     /// dropped.

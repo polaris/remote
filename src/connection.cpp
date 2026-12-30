@@ -67,14 +67,14 @@ connection::connection(any_stream stream, boost::asio::any_io_executor strand, c
 }
 
 boost::asio::awaitable<msgpack::object_handle> connection::receive() {
-    msgpack::object_handle message;
+    msgpack::object_handle handle;
     for (;;) {
         // The unpacker parses incrementally; count the bytes of the current message as they
         // are consumed, whether or not the message is complete yet.
         const std::size_t unparsed_before = unpacker_.nonparsed_size();
         bool complete = false;
         try {
-            complete = unpacker_.next(message);
+            complete = unpacker_.next(handle);
         } catch (const msgpack::size_overflow &) {
             throw boost::system::system_error{error::message_too_large};
         } catch (const msgpack::unpack_error &ex) {
@@ -89,7 +89,7 @@ boost::asio::awaitable<msgpack::object_handle> connection::receive() {
         }
         if (complete) {
             message_size_ = 0;
-            co_return message;
+            co_return handle;
         }
         unpacker_.reserve_buffer(read_size);
         // The read completes on the strand, where the coroutine that awaits it runs.
@@ -99,11 +99,11 @@ boost::asio::awaitable<msgpack::object_handle> connection::receive() {
     }
 }
 
-void connection::send(outgoing_message message) {
+void connection::send(outgoing_message outgoing) {
     if (!open_ || closing_) {
         return;
     }
-    queue_.push_back(std::move(message));
+    queue_.push_back(std::move(outgoing));
     if (writing_.empty()) {
         write_queued();
     }
@@ -115,10 +115,10 @@ void connection::write_queued() {
     // that a write is in flight.
     writing_.swap(queue_);
     buffers_.clear();
-    for (const auto &message : writing_) {
-        buffers_.emplace_back(message.header.data(), message.header.size());
-        if (message.payload.size() != 0) {
-            buffers_.emplace_back(message.payload.data(), message.payload.size());
+    for (const auto &queued : writing_) {
+        buffers_.emplace_back(queued.header.data(), queued.header.size());
+        if (queued.payload.size() != 0) {
+            buffers_.emplace_back(queued.payload.data(), queued.payload.size());
         }
     }
     // A span, because async_write copies the buffer sequence it is given; buffers_ itself does
