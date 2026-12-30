@@ -84,9 +84,21 @@ private:
     // One table of functions per stored type: what a virtual function table would be, without
     // making the callable derive from a base class.
     struct vtable {
-        R (*invoke)(void *storage, Args &&...args);
-        void (*move)(void *from, void *to) noexcept;   // moves into raw storage and destroys the source
-        void (*destroy)(void *storage) noexcept;
+        using invoke_function = R (*)(void *storage, Args &&...args);
+        using move_function = void (*)(void *from, void *to) noexcept;
+        using destroy_function = void (*)(void *storage) noexcept;
+
+        // A constructor rather than designated initializers: MSVC warns (C4268) that the constant
+        // tables below, built from designated initializers, are filled with zeros.
+        constexpr vtable(invoke_function invoke_fn, move_function move_fn, destroy_function destroy_fn) noexcept
+                : invoke{invoke_fn}
+                , move{move_fn}
+                , destroy{destroy_fn} {
+        }
+
+        invoke_function invoke;
+        move_function move;   // moves into raw storage and destroys the source
+        destroy_function destroy;
     };
 
     template<typename T>
@@ -121,11 +133,8 @@ private:
     };
 
     template<typename T>
-    static constexpr vtable inline_vtable{
-            .invoke = &inline_functions<T>::invoke,
-            .move = &inline_functions<T>::move,
-            .destroy = &inline_functions<T>::destroy,
-    };
+    static constexpr vtable inline_vtable{&inline_functions<T>::invoke, &inline_functions<T>::move,
+                                          &inline_functions<T>::destroy};
 
     // The storage holds a pointer to the callable; moving the wrapper moves only the pointer.
     template<typename T>
@@ -142,11 +151,8 @@ private:
     };
 
     template<typename T>
-    static constexpr vtable heap_vtable{
-            .invoke = &heap_functions<T>::invoke,
-            .move = &heap_functions<T>::move,
-            .destroy = &heap_functions<T>::destroy,
-    };
+    static constexpr vtable heap_vtable{&heap_functions<T>::invoke, &heap_functions<T>::move,
+                                        &heap_functions<T>::destroy};
 
     void *storage() const noexcept {
         return static_cast<void *>(storage_.data());
