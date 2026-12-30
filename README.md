@@ -23,7 +23,7 @@ int sum = co_await client.async_call(add(1, 2));
 - **Type-safe procedures.** Arguments and results are checked at compile time. Any type msgpack can serialize is supported, including standard containers, `std::optional`, `std::tuple`, and custom structs via `MSGPACK_DEFINE`. Procedure names must be compile-time constants, such as string literals.
 - **Asio-native API.** Every asynchronous operation takes a completion token, so you can use `co_await`, futures, or callbacks. The API supports per-operation cancellation, including timeouts with `||`.
 - **Cancellation over the wire.** A call that is cancelled or times out cancels its handler on the other side.
-- **Asynchronous handlers.** A handler can return `boost::asio::awaitable<T>` and wait on I/O itself. Requests on one connection run concurrently, and their responses go out as each handler finishes.
+- **Asynchronous handlers.** A handler can return `boost::asio::awaitable<T>` and wait on I/O itself. Requests on one connection run concurrently, and their responses go out as each handler finishes. A synchronous handler that blocks can run on a thread pool instead of the connection's strand.
 - **Pipelining.** Many calls can be in flight on one connection at the same time.
 - **Calls in both directions.** A client can serve procedures as well, and a handler can call the other side of its connection, for example to notify subscribers.
 - **Any byte stream.** TCP out of the box; Unix domain sockets, TLS streams and in-memory pipes through `server::serve` and `client::attach`.
@@ -147,6 +147,23 @@ server.add_procedure(delayed_echo, [](std::string text) -> boost::asio::awaitabl
     co_return text;
 });
 ```
+
+### Handlers that block
+
+A synchronous handler runs on the strand of its connection: while it runs, the connection handles nothing else, and neither does the thread. Pass an executor to `add_procedure` to run the handler there instead, a `thread_pool`'s for example:
+
+```cpp
+inline constexpr remote::procedure<"render", std::string(std::string)> render;
+
+boost::asio::io_context io;
+boost::asio::thread_pool pool{4};
+remote::server server{io.get_executor(), {boost::asio::ip::tcp::v4(), 7070}};
+server.add_procedure(render, pool.get_executor(), [](const std::string &scene) {
+    return render_image(scene);   // takes seconds
+});
+```
+
+The arguments are converted on the strand. The handler runs on the executor, and its result goes back to the strand, which sends the response. So the pool must outlive the server, and the `io_context` must outlive the pool: declared in this order, they are destroyed in the right one. Such a handler may run concurrently with itself, even for calls on the same connection, so it must be thread-safe. It cannot be interrupted, but it can poll `context::cancelled()`. Only synchronous handlers take an executor: one that returns an awaitable waits without blocking anyway, and can switch executors itself.
 
 ### Call context
 
@@ -384,6 +401,7 @@ target_link_libraries(app PRIVATE remote::remote)
 - **One session per connection.** Client and server share the code that serves a connection. A session sends calls and matches the responses to them by message ID, and it runs the handlers for the calls it receives. It allocates message IDs on its strand, and skips those still in use. An ID stays in use until its response arrives, even after its call has been cancelled or has timed out, so a late response never reaches another call. A `peer` refers to its session through a `weak_ptr`, so a handler that keeps one does not keep the connection alive, and no cycle of `shared_ptr`s can form.
 - **Write queue.** While a write is in flight, outgoing messages wait in a queue. When the write completes, everything queued goes out together in one gathering write. Messages are not copied into one buffer for that: each message's header is packed for it, and the arguments or the result follow as they were serialized.
 - **Backpressure in the read loop.** A call from the other side holds its place among the calls in flight until the message that answers it leaves the write queue: the place is a small token that frees itself when destroyed, and the queued response carries it. The memory of the request is freed sooner, once the handler is done. At the limit, the read loop waits on a timer that never expires, and freeing a place cancels that wait. Because only the read loop delivers responses, it reads on while this side waits for some, and refuses the calls that find no place.
+- **Handlers on other executors.** For a handler registered with an executor, the coroutine that serves the call converts the arguments on the strand, then `co_spawn`s the part that calls the handler and serializes the result onto the executor, and awaits it. When that part is done, the awaiting coroutine resumes on the strand: a coroutine always resumes on its own executor. The call's cancellation slot is not passed on, since it would be signalled on the strand while the handler runs on the executor; the handler reads the atomic flag behind `context::cancelled()` instead.
 - **Graceful stop with the same parts.** A session that drains refuses every call, as if none found a place. A coroutine waits on another timer used as a signal until the last call in flight frees its place; since a place is freed only once the response has been written, every response is out by then. The connection then stops taking messages, writes what it has queued, and closes. `server::async_stop` is a coroutine spawned with the caller's completion token, so it supports every token, and cancellation through the token's cancellation slot.
 - **Coroutines throughout.** The accept loop, connection read loops and each request are coroutines. A pending call waits on a timer that the response reader cancels, which also gives per-operation cancellation for free.
 - **Eager serialization.** `add(1, 2)` serializes the arguments immediately, so the arguments never need to outlive an asynchronous call.

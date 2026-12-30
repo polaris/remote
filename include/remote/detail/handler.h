@@ -4,7 +4,12 @@
 #include "unique_function.h"
 #include "../context.h"
 
+#include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/use_awaitable.hpp>
 
 #include <msgpack.hpp>
 
@@ -116,6 +121,22 @@ decltype(auto) call_handler(Handler &handler, [[maybe_unused]] context &ctx, std
     }
 }
 
+/// What the handler returns when it serves a call, with or without the context.
+template<typename Handler, typename Result, typename... Args>
+using handler_result_t = std::remove_cvref_t<decltype(call_handler<Result>(
+        std::declval<Handler &>(), std::declval<context &>(), std::declval<std::tuple<std::decay_t<Args>...>>()))>;
+
+}   // namespace detail
+
+/// Holds if Handler can serve the procedure, as handler_for says, and returns the result itself
+/// rather than an awaitable of it.
+template<typename Handler, typename Result, typename... Args>
+concept synchronous_handler_for =
+        handler_for<Handler, Result, Args...>
+        && !detail::is_awaitable<detail::handler_result_t<Handler, Result, Args...>>::value;
+
+namespace detail {
+
 // `handler` points into a handler_table, which does not change once connections use it and
 // outlives every call. `ctx` belongs to the call and outlives the returned awaitable.
 template<typename Result, typename Handler, typename Tuple>
@@ -141,6 +162,19 @@ boost::asio::awaitable<msgpack::sbuffer> invoke(Handler *handler, context *ctx, 
     co_return packed;
 }
 
+// Like invoke(), for a synchronous handler that runs on another executor. co_spawn hands
+// invoke() to that executor, and when it is done, resumes this coroutine on its own executor, the
+// strand, with the result or the exception. The call's cancellation slot is not passed on: a
+// synchronous handler cannot be interrupted anyway, and the slot would be signalled on the strand
+// while the handler runs elsewhere. The handler can poll context::cancelled() instead.
+template<typename Result, typename Handler, typename Tuple>
+boost::asio::awaitable<msgpack::sbuffer> invoke_on(boost::asio::any_io_executor executor, Handler *handler,
+                                                   context *ctx, Tuple arguments) {
+    co_return co_await boost::asio::co_spawn(
+            executor, invoke<Result>(handler, ctx, std::move(arguments)),
+            boost::asio::bind_cancellation_slot(boost::asio::cancellation_slot{}, boost::asio::use_awaitable));
+}
+
 /// Wraps the handler of a procedure with the given result and arguments for a handler_table.
 template<typename Result, typename... Args, typename Handler>
 procedure_handler make_handler(Handler handler) {
@@ -149,6 +183,17 @@ procedure_handler make_handler(Handler handler) {
         // Arguments are converted eagerly so that conversion errors are reported as
         // invalid_arguments before the handler runs.
         return invoke<Result>(&handler, &ctx, convert_arguments<arguments>(params));
+    };
+}
+
+/// Wraps a synchronous handler that runs on the given executor for a handler_table. The
+/// arguments are still converted on the strand of the connection.
+template<typename Result, typename... Args, typename Handler>
+procedure_handler make_handler_on(boost::asio::any_io_executor executor, Handler handler) {
+    using arguments = std::tuple<std::decay_t<Args>...>;
+    return [executor = std::move(executor), handler = std::move(handler)](context &ctx,
+                                                                          const msgpack::object &params) mutable {
+        return invoke_on<Result>(executor, &handler, &ctx, convert_arguments<arguments>(params));
     };
 }
 

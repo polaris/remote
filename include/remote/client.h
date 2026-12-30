@@ -140,6 +140,13 @@ public:
         requires handler_for<Handler, Result, Args...>
     void add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler);
 
+    /// Registers a synchronous handler that runs on the given executor, just like the
+    /// server::add_procedure overload that takes one.
+    template<fixed_string Name, typename Result, typename... Args, typename Handler>
+        requires synchronous_handler_for<Handler, Result, Args...>
+    void add_procedure(const procedure<Name, Result(Args...)> &proc, const boost::asio::any_io_executor &executor,
+                       Handler handler);
+
     /// Connects to a server, replacing an existing connection.
     ///
     /// Completion signature: void(std::exception_ptr).
@@ -199,6 +206,13 @@ template<fixed_string Name, typename Result, typename... Args, typename Handler>
     requires handler_for<Handler, Result, Args...>
 void client::add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler) {
     impl_->add_handler(proc.name(), detail::make_handler<Result, Args...>(std::move(handler)));
+}
+
+template<fixed_string Name, typename Result, typename... Args, typename Handler>
+    requires synchronous_handler_for<Handler, Result, Args...>
+void client::add_procedure(const procedure<Name, Result(Args...)> &proc, const boost::asio::any_io_executor &executor,
+                           Handler handler) {
+    impl_->add_handler(proc.name(), detail::make_handler_on<Result, Args...>(executor, std::move(handler)));
 }
 
 template<typename Token>

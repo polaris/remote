@@ -39,7 +39,8 @@ public:
     /// True for a notification: a call that has no response.
     bool is_notification() const noexcept;
 
-    /// The strand of the connection that the call came in on. It runs the handler.
+    /// The strand of the connection that the call came in on. It runs the handler, unless the
+    /// handler was registered with an executor of its own.
     executor_type get_executor() const noexcept;
 
     /// The other side of the connection, to call its procedures: a server calls back the client
@@ -50,8 +51,9 @@ public:
     /// True once the call has been cancelled: the caller cancelled it or gave up waiting, or the
     /// connection was lost. A handler that returns an awaitable is cancelled through its
     /// cancellation slot as well: the operation it waits for fails with
-    /// boost::asio::error::operation_aborted, and so does the next one it starts. Notifications
-    /// are never cancelled.
+    /// boost::asio::error::operation_aborted, and so does the next one it starts. A synchronous
+    /// handler, which cannot be interrupted, can poll it to stop early. Notifications are never
+    /// cancelled.
     bool cancelled() const noexcept;
 
 private:

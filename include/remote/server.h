@@ -64,6 +64,20 @@ public:
         requires handler_for<Handler, Result, Args...>
     void add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler);
 
+    /// Registers a synchronous handler that runs on the given executor, a thread_pool's for
+    /// example, instead of the strand of its connection, so that a handler which blocks or
+    /// computes for long does not hold up the connection. The arguments are converted on the
+    /// strand, which also sends the response. The handler may run concurrently with itself,
+    /// even for calls on the same connection, so it must be thread-safe. It cannot be
+    /// interrupted, but it can poll context::cancelled(). Since its result goes back to the
+    /// strand, destroy a thread_pool after the server and before the server's execution context.
+    ///
+    /// Must be called before start(), like the overload without an executor.
+    template<fixed_string Name, typename Result, typename... Args, typename Handler>
+        requires synchronous_handler_for<Handler, Result, Args...>
+    void add_procedure(const procedure<Name, Result(Args...)> &proc, const boost::asio::any_io_executor &executor,
+                       Handler handler);
+
     /// Starts accepting connections. Throws std::logic_error if the server has been started.
     void start();
 
@@ -114,6 +128,13 @@ template<fixed_string Name, typename Result, typename... Args, typename Handler>
     requires handler_for<Handler, Result, Args...>
 void server::add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler) {
     add_handler(proc.name(), detail::make_handler<Result, Args...>(std::move(handler)));
+}
+
+template<fixed_string Name, typename Result, typename... Args, typename Handler>
+    requires synchronous_handler_for<Handler, Result, Args...>
+void server::add_procedure(const procedure<Name, Result(Args...)> &proc, const boost::asio::any_io_executor &executor,
+                           Handler handler) {
+    add_handler(proc.name(), detail::make_handler_on<Result, Args...>(executor, std::move(handler)));
 }
 
 template<async_stream Stream>

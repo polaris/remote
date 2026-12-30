@@ -89,6 +89,14 @@ static_assert(!remote::handler_for<std::string (*)(remote::context &, int, int),
 static_assert(registrable<decltype(add), int (*)(int, int)>);
 static_assert(!registrable<decltype(add), std::string (*)(int, int)>);
 
+// Only handlers that return the result itself can run on an executor of their own.
+static_assert(remote::synchronous_handler_for<int (*)(int, int), int, int, int>);
+static_assert(remote::synchronous_handler_for<int (*)(remote::context &, int, int), int, int, int>);
+static_assert(remote::synchronous_handler_for<void (*)(), void>);
+static_assert(!remote::synchronous_handler_for<boost::asio::awaitable<int> (*)(int, int), int, int, int>);
+static_assert(!remote::synchronous_handler_for<boost::asio::awaitable<int> (*)(remote::context &, int), int, int>);
+static_assert(!remote::synchronous_handler_for<std::string (*)(int, int), int, int, int>);
+
 // A service rejects duplicate names.
 using example_service = remote::service<add, echo, get>;
 static_assert(example_service::names.size() == 3);

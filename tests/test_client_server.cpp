@@ -15,6 +15,7 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/read.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/thread_pool.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
@@ -112,9 +113,15 @@ inline constexpr remote::procedure<"track", int(int)> track;
 inline constexpr remote::procedure<"wait_forever", void()> wait_forever;
 inline constexpr remote::procedure<"wait_cancelled", bool()> wait_cancelled;
 
+// Served on a thread pool: wait_for_release blocks until release is called, or until its call is
+// cancelled, and returns whether it was cancelled.
+inline constexpr remote::procedure<"wait_for_release", bool()> wait_for_release;
+inline constexpr remote::procedure<"release", void()> release;
+
 // Served by the client.
 inline constexpr remote::procedure<"client_name", std::string()> client_name;
 inline constexpr remote::procedure<"on_event", void(int)> on_event;
+inline constexpr remote::procedure<"pooled_name", std::string()> pooled_name;   // on the thread pool
 
 }   // namespace api
 
@@ -208,6 +215,19 @@ struct fixture {
             --running;
             co_return milliseconds;
         });
+        server.add_procedure(api::wait_for_release, pool.get_executor(), [this](const remote::context &ctx) {
+            wait_thread = std::this_thread::get_id();
+            // Gives up eventually, so that a test that fails does not hang.
+            const auto give_up = std::chrono::steady_clock::now() + 5s;
+            while (!released && !ctx.cancelled() && std::chrono::steady_clock::now() < give_up) {
+                std::this_thread::sleep_for(1ms);
+            }
+            const bool cancelled = ctx.cancelled();
+            wait_saw_cancellation = cancelled;
+            wait_ended = true;
+            return cancelled;
+        });
+        server.add_procedure(api::release, [this] { released = true; });
         server.add_procedure(api::wait_cancelled, [this]() -> asio::awaitable<bool> {
             if (!cancelled_wait) {
                 co_await cancellation_seen.async_wait(asio::as_tuple(asio::use_awaitable));
@@ -215,6 +235,10 @@ struct fixture {
             co_return cancelled_wait.value_or(false);
         });
         client.add_procedure(api::client_name, [] { return std::string{"client"}; });
+        client.add_procedure(api::pooled_name, pool.get_executor(), [this] {
+            pooled_thread = std::this_thread::get_id();
+            return std::string{"pooled"};
+        });
         client.add_procedure(api::on_event, [this](int value) {
             events.push_back(value);
             event_signal.cancel();
@@ -257,6 +281,8 @@ struct fixture {
     }
 
     asio::io_context io;
+    // Runs the handlers that are registered with its executor. It is destroyed after the server.
+    asio::thread_pool pool{2};
     remote::server server;
     remote::client client;
     std::vector<int> recorded;
@@ -275,6 +301,15 @@ struct fixture {
     // How many calls of track run, and the most that ran at a time.
     int running = 0;
     int most_running = 0;
+
+    // Set by release. The handler of wait_for_release records the thread it ran on, and when it
+    // ends, whether its call was cancelled.
+    std::atomic<bool> released{false};
+    std::atomic<std::thread::id> wait_thread;
+    std::atomic<bool> wait_saw_cancellation{false};
+    std::atomic<bool> wait_ended{false};
+    // The thread that the client's handler of pooled_name ran on.
+    std::atomic<std::thread::id> pooled_thread;
 };
 
 boost::system::error_code error_of(const std::function<void()> &f) {
@@ -991,6 +1026,40 @@ TEST_CASE_METHOD(fixture, "servers without connections stop gracefully right awa
     run(server.async_stop(asio::use_awaitable));
 
     CHECK_THROWS_AS(connect(), boost::system::system_error);
+}
+
+TEST_CASE_METHOD(fixture, "synchronous handlers can run on a thread pool", "[server][pool]") {
+    connect();
+    std::optional<bool> cancelled;
+    client.async_call(api::wait_for_release(), [&](const std::exception_ptr &ex, bool value) {
+        CHECK(!ex);
+        cancelled = value;
+    });
+    // wait_for_release blocks a thread of the pool, not the strand, so the connection takes the
+    // call to release meanwhile.
+    run(client.async_call(api::release(), asio::use_awaitable));
+    run_until(io, [&] { return cancelled.has_value(); });
+    CHECK(cancelled == false);
+    CHECK(wait_thread.load() != std::this_thread::get_id());
+}
+
+TEST_CASE_METHOD(fixture, "clients run synchronous handlers on a thread pool too", "[client][pool][bidi]") {
+    connect();
+    run(client.async_call(api::subscribe(), asio::use_awaitable));
+
+    REQUIRE(subscribers.size() == 1);
+    CHECK(run(subscribers.front().async_call(api::pooled_name(), asio::use_awaitable)) == "pooled");
+    CHECK(pooled_thread.load() != std::this_thread::get_id());
+}
+
+TEST_CASE_METHOD(fixture, "synchronous handlers on a thread pool see that their call was cancelled",
+                 "[server][pool][cancel]") {
+    connect();
+    // The handler cannot be interrupted, but its context tells it that the caller gave up.
+    CHECK(error_of([&] { run(client.async_call(api::wait_for_release().with_timeout(50ms), asio::use_awaitable)); })
+          == remote::error::timed_out);
+    run_until(io, [&] { return wait_ended.load(); });
+    CHECK(wait_saw_cancellation);
 }
 
 TEST_CASE_METHOD(fixture, "clients reject procedures added after connecting", "[client]") {
