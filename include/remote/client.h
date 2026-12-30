@@ -222,6 +222,11 @@ void client::attach(Stream stream) {
     impl_->attach(detail::any_stream{std::move(stream)});
 }
 
+// Run against libstdc++, the static analyzer of clang-tidy reports that the request's buffer
+// leaks here. It follows the call into async_compose, gives up on some of the moves there, of a
+// std::string and of an any_io_executor, and forgets what the moved operation holds, the buffer
+// included. LeakSanitizer runs these calls in the tests and finds no leak.
+// NOLINTBEGIN(clang-analyzer-unix.Malloc)
 template<typename Result, typename Token>
 auto client::async_call(invocation<Result> call, Token &&token) {
     const auto timeout = call.timeout();
@@ -236,6 +241,7 @@ auto client::async_call(invocation<Result> call, Token &&token) {
                                        .timeout = timeout},
                                       std::forward<Token>(token));
 }
+// NOLINTEND(clang-analyzer-unix.Malloc)
 
 template<typename Result>
 Result client::call(invocation<Result> call) {

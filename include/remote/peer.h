@@ -68,6 +68,8 @@ private:
     executor_type strand_;
 };
 
+// The analyzer reports a false leak here, as in client::async_call.
+// NOLINTBEGIN(clang-analyzer-unix.Malloc)
 template<typename Result, typename Token>
 auto peer::async_call(invocation<Result> call, Token &&token) const {
     const auto timeout = call.timeout();
@@ -80,6 +82,7 @@ auto peer::async_call(invocation<Result> call, Token &&token) const {
                                        .timeout = timeout},
                                       std::forward<Token>(token));
 }
+// NOLINTEND(clang-analyzer-unix.Malloc)
 
 template<typename Result>
 void peer::notify(invocation<Result> call) const {
