@@ -146,22 +146,24 @@ private:
     static boost::asio::awaitable<void> handle_request(std::shared_ptr<server_impl> self,
                                                        std::shared_ptr<connection> conn, request req,
                                                        [[maybe_unused]] msgpack::object_handle handle) {
-        msgpack::sbuffer response;
+        outgoing_message response;
         try {
             const auto it = self->handlers_.find(req.method);
             if (it == self->handlers_.end()) {
-                response = pack_error(req.msgid, error::unknown_procedure,
-                                      "unknown procedure '" + std::string{req.method} + "'");
+                response.header = pack_error(req.msgid, error::unknown_procedure,
+                                             "unknown procedure '" + std::string{req.method} + "'");
             } else {
                 boost::asio::awaitable<msgpack::sbuffer> invocation = it->second(req.params);
-                response = pack_result(req.msgid, co_await std::move(invocation));
+                // The result follows the header as the handler serialized it.
+                msgpack::sbuffer result = co_await std::move(invocation);
+                response = {.header = pack_result_header(req.msgid), .payload = std::move(result)};
             }
         } catch (const invalid_arguments &ex) {
-            response = pack_error(req.msgid, error::invalid_arguments, ex.what());
+            response = {.header = pack_error(req.msgid, error::invalid_arguments, ex.what()), .payload = {}};
         } catch (const std::exception &ex) {
-            response = pack_error(req.msgid, error::procedure_failed, ex.what());
+            response = {.header = pack_error(req.msgid, error::procedure_failed, ex.what()), .payload = {}};
         } catch (...) {
-            response = pack_error(req.msgid, error::procedure_failed, "unknown exception");
+            response = {.header = pack_error(req.msgid, error::procedure_failed, "unknown exception"), .payload = {}};
         }
         conn->send(std::move(response));
     }

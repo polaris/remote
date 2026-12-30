@@ -51,11 +51,31 @@ struct notification {
 
 using message = std::variant<request, response, notification>;
 
+/// A message to send, in two parts that are written one after the other without being copied
+/// into one buffer: a header packed for this message, and a payload that was serialized before,
+/// such as the arguments of a call or the result of a procedure. The payload may be empty.
+struct outgoing_message {
+    msgpack::sbuffer header;
+    msgpack::sbuffer payload;
+};
+
 /// Throws boost::system::system_error with error::protocol_error if obj is not a valid message.
 message parse_message(const msgpack::object &obj);
 
 // Messages are assembled from parts that have already been serialized: msgpack values are
-// self-delimiting, so a serialized value can be appended to a buffer as is.
+// self-delimiting, so a serialized value can follow a header as is, in the same buffer or in
+// the next buffer of a gathering write.
+
+/// [0, msgid, method, …], to be followed by the serialized params array.
+msgpack::sbuffer pack_request_header(std::uint32_t msgid, std::string_view method);
+
+/// [2, method, …], to be followed by the serialized params array.
+msgpack::sbuffer pack_notification_header(std::string_view method);
+
+/// [1, msgid, nil, …], to be followed by the serialized result.
+msgpack::sbuffer pack_result_header(std::uint32_t msgid);
+
+/// Complete messages in one buffer.
 
 msgpack::sbuffer pack_request(std::uint32_t msgid, std::string_view method, const msgpack::sbuffer &params);
 

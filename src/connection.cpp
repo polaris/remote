@@ -8,6 +8,7 @@
 #include <boost/system/system_error.hpp>
 
 #include <algorithm>
+#include <span>
 
 namespace remote::detail {
 
@@ -99,32 +100,46 @@ boost::asio::awaitable<msgpack::object_handle> connection::receive() {
     }
 }
 
-void connection::send(msgpack::sbuffer message) {
+void connection::send(outgoing_message message) {
     if (!socket_.is_open()) {
         return;
     }
-    write_queue_.push_back(std::move(message));
-    if (write_queue_.size() == 1) {
-        write_next();
+    queue_.push_back(std::move(message));
+    if (writing_.empty()) {
+        write_queued();
     }
 }
 
-void connection::write_next() {
-    // The message stays at the front of the queue until the write completes. Its presence
-    // tells send() that a write is in flight, and it keeps the buffer alive.
-    const msgpack::sbuffer &message = write_queue_.front();
-    boost::asio::async_write(socket_, boost::asio::buffer(message.data(), message.size()),
-                             [self = shared_from_this()](boost::system::error_code ec, std::size_t) {
-                                 if (ec) {
-                                     self->write_queue_.clear();
-                                     self->close();
-                                     return;
-                                 }
-                                 self->write_queue_.pop_front();
-                                 if (!self->write_queue_.empty()) {
-                                     self->write_next();
-                                 }
+void connection::write_queued() {
+    // Everything queued goes out in one write. The messages stay in writing_ until the write
+    // completes: they own the bytes that the buffers point to, and their presence tells send()
+    // that a write is in flight.
+    writing_.swap(queue_);
+    buffers_.clear();
+    for (const auto &message : writing_) {
+        buffers_.emplace_back(message.header.data(), message.header.size());
+        if (message.payload.size() != 0) {
+            buffers_.emplace_back(message.payload.data(), message.payload.size());
+        }
+    }
+    // A span, because async_write copies the buffer sequence it is given; buffers_ itself does
+    // not change while the write is in flight.
+    boost::asio::async_write(socket_, std::span<const boost::asio::const_buffer>{buffers_},
+                             [self = shared_from_this()](const boost::system::error_code &ec, std::size_t /*bytes*/) {
+                                 self->written(ec);
                              });
+}
+
+void connection::written(const boost::system::error_code &ec) {
+    writing_.clear();
+    if (ec) {
+        queue_.clear();
+        close();
+        return;
+    }
+    if (!queue_.empty()) {
+        write_queued();
+    }
 }
 
 void connection::close() {

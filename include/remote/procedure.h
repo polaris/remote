@@ -124,10 +124,32 @@ public:
             , params_{std::move(params)} {
     }
 
+    // msgpack::sbuffer cannot be copied, so copy its bytes.
+    invocation(const invocation &other)
+            : method_{other.method_}
+            , timeout_{other.timeout_} {
+        params_.write(other.params_.data(), other.params_.size());
+    }
+
+    invocation &operator=(const invocation &other) {
+        if (this != &other) {
+            invocation copy{other};
+            *this = std::move(copy);
+        }
+        return *this;
+    }
+
+    invocation(invocation &&) noexcept = default;
+    invocation &operator=(invocation &&) noexcept = default;
+    ~invocation() = default;
+
     std::string_view method() const noexcept { return method_; }
 
     /// The arguments as a serialized msgpack array.
-    const msgpack::sbuffer &params() const noexcept { return params_; }
+    const msgpack::sbuffer &params() const & noexcept { return params_; }
+
+    /// Takes the arguments out of an invocation that is no longer needed, without copying them.
+    msgpack::sbuffer params() && noexcept { return std::move(params_); }
 
     std::optional<std::chrono::milliseconds> timeout() const noexcept { return timeout_; }
 

@@ -94,7 +94,7 @@ void client_impl::attach(const std::shared_ptr<client_impl> &self, boost::asio::
 
 boost::asio::awaitable<msgpack::object_handle> client_impl::transact(std::shared_ptr<client_impl> self,
                                                                      std::uint32_t msgid,
-                                                                     msgpack::sbuffer request,
+                                                                     outgoing_message request,
                                                                      std::optional<std::chrono::milliseconds> timeout) {
     if (!self->connection_ || !self->connection_->is_open()) {
         throw boost::system::system_error{error::not_connected};
@@ -170,7 +170,7 @@ void client_impl::fail_pending_calls(const connection *conn, const boost::system
     }
 }
 
-void client_impl::notify(msgpack::sbuffer notification) {
+void client_impl::notify(outgoing_message notification) {
     boost::asio::dispatch(strand_, [self = shared_from_this(),
                                     notification = std::move(notification)]() mutable {
         if (self->connection_) {

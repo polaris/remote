@@ -47,10 +47,10 @@ public:
 
     template<typename Result>
     static boost::asio::awaitable<Result> call(std::shared_ptr<client_impl> self, std::uint32_t msgid,
-                                               msgpack::sbuffer request,
+                                               outgoing_message request,
                                                std::optional<std::chrono::milliseconds> timeout);
 
-    void notify(msgpack::sbuffer notification);
+    void notify(outgoing_message notification);
 
     void close();
 
@@ -73,7 +73,7 @@ private:
     /// Sends a request and waits for the response. Returns the handle that owns the result.
     static boost::asio::awaitable<msgpack::object_handle> transact(std::shared_ptr<client_impl> self,
                                                                    std::uint32_t msgid,
-                                                                   msgpack::sbuffer request,
+                                                                   outgoing_message request,
                                                                    std::optional<std::chrono::milliseconds> timeout);
 
     void fail_pending_calls(const connection *conn, const boost::system::error_code &ec);
@@ -90,7 +90,7 @@ private:
 
 template<typename Result>
 boost::asio::awaitable<Result> client_impl::call(std::shared_ptr<client_impl> self, std::uint32_t msgid,
-                                                 msgpack::sbuffer request,
+                                                 outgoing_message request,
                                                  std::optional<std::chrono::milliseconds> timeout) {
     const msgpack::object_handle result =
             co_await transact(std::move(self), msgid, std::move(request), timeout);
@@ -145,22 +145,25 @@ public:
     ///
     ///     int sum = co_await client.async_call(add(1, 2));
     ///
+    /// The invocation is taken by value. A temporary, as above, or an invocation passed with
+    /// std::move sends its arguments without copying them.
+    ///
     /// Completion signature: void(std::exception_ptr, Result), or void(std::exception_ptr) if
     /// Result is void. Supports per-operation cancellation; a cancelled call completes with
     /// boost::asio::error::operation_aborted and its response is discarded.
     template<typename Result, typename Token = boost::asio::default_completion_token_t<executor_type>>
-    auto async_call(const invocation<Result> &call, Token &&token = {});
+    auto async_call(invocation<Result> call, Token &&token = {});
 
     /// Calls a remote procedure and blocks until it completes.
     ///
     /// The executor must be run by another thread. Calling this from a thread that runs the
     /// executor deadlocks.
     template<typename Result>
-    Result call(const invocation<Result> &call);
+    Result call(invocation<Result> call);
 
     /// Sends a notification: a call that has no response. Errors are not reported.
     template<typename Result>
-    void notify(const invocation<Result> &call);
+    void notify(invocation<Result> call);
 
     /// Closes the connection. Pending calls fail with boost::asio::error::operation_aborted.
     void close();
@@ -187,24 +190,26 @@ auto client::async_connect(std::string host, std::string service, Token &&token)
 }
 
 template<typename Result, typename Token>
-auto client::async_call(const invocation<Result> &call, Token &&token) {
+auto client::async_call(invocation<Result> call, Token &&token) {
     const std::uint32_t msgid = impl_->next_msgid();
-    return boost::asio::co_spawn(
-            impl_->strand(),
-            detail::client_impl::call<Result>(impl_, msgid,
-                                              detail::pack_request(msgid, call.method(), call.params()),
-                                              call.timeout()),
-            std::forward<Token>(token));
+    const auto timeout = call.timeout();
+    // The header is packed for this call; the arguments follow it as they were serialized.
+    detail::outgoing_message request{.header = detail::pack_request_header(msgid, call.method()),
+                                     .payload = std::move(call).params()};
+    return boost::asio::co_spawn(impl_->strand(),
+                                 detail::client_impl::call<Result>(impl_, msgid, std::move(request), timeout),
+                                 std::forward<Token>(token));
 }
 
 template<typename Result>
-Result client::call(const invocation<Result> &call) {
-    return async_call(call, boost::asio::use_future).get();
+Result client::call(invocation<Result> call) {
+    return async_call(std::move(call), boost::asio::use_future).get();
 }
 
 template<typename Result>
-void client::notify(const invocation<Result> &call) {
-    impl_->notify(detail::pack_notification(call.method(), call.params()));
+void client::notify(invocation<Result> call) {
+    impl_->notify(detail::outgoing_message{.header = detail::pack_notification_header(call.method()),
+                                           .payload = std::move(call).params()});
 }
 
 }   // namespace remote

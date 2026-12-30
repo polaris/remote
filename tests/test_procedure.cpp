@@ -100,3 +100,14 @@ TEST_CASE("invocations carry the serialized arguments", "[procedure]") {
     const auto params = msgpack::unpack(call.params().data(), call.params().size());
     CHECK(params.get().as<std::tuple<int, int>>() == std::tuple{2, 3});
 }
+
+TEST_CASE("invocations can be copied", "[procedure]") {
+    const auto original = echo("text").with_timeout(std::chrono::milliseconds{5});
+    const auto copy = original;   // NOLINT(performance-unnecessary-copy-initialization): tests the copy
+    CHECK(copy.method() == original.method());
+    CHECK(copy.timeout() == original.timeout());
+    REQUIRE(copy.params().size() == original.params().size());
+    CHECK(std::string_view{copy.params().data(), copy.params().size()}
+          == std::string_view{original.params().data(), original.params().size()});
+    CHECK(copy.params().data() != original.params().data());
+}

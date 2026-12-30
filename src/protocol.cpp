@@ -77,34 +77,49 @@ message parse_message(const msgpack::object &obj) {
     }
 }
 
-msgpack::sbuffer pack_request(std::uint32_t msgid, std::string_view method, const msgpack::sbuffer &params) {
+msgpack::sbuffer pack_request_header(std::uint32_t msgid, std::string_view method) {
     msgpack::sbuffer buffer;
     msgpack::packer<msgpack::sbuffer> packer{buffer};
     packer.pack_array(4);
     packer.pack(static_cast<int>(message_type::request));
     packer.pack(msgid);
     packer.pack(method);
-    buffer.write(params.data(), params.size());
     return buffer;
 }
 
-msgpack::sbuffer pack_notification(std::string_view method, const msgpack::sbuffer &params) {
+msgpack::sbuffer pack_notification_header(std::string_view method) {
     msgpack::sbuffer buffer;
     msgpack::packer<msgpack::sbuffer> packer{buffer};
     packer.pack_array(3);
     packer.pack(static_cast<int>(message_type::notification));
     packer.pack(method);
-    buffer.write(params.data(), params.size());
     return buffer;
 }
 
-msgpack::sbuffer pack_result(std::uint32_t msgid, const msgpack::sbuffer &result) {
+msgpack::sbuffer pack_result_header(std::uint32_t msgid) {
     msgpack::sbuffer buffer;
     msgpack::packer<msgpack::sbuffer> packer{buffer};
     packer.pack_array(4);
     packer.pack(static_cast<int>(message_type::response));
     packer.pack(msgid);
     packer.pack_nil();
+    return buffer;
+}
+
+msgpack::sbuffer pack_request(std::uint32_t msgid, std::string_view method, const msgpack::sbuffer &params) {
+    msgpack::sbuffer buffer = pack_request_header(msgid, method);
+    buffer.write(params.data(), params.size());
+    return buffer;
+}
+
+msgpack::sbuffer pack_notification(std::string_view method, const msgpack::sbuffer &params) {
+    msgpack::sbuffer buffer = pack_notification_header(method);
+    buffer.write(params.data(), params.size());
+    return buffer;
+}
+
+msgpack::sbuffer pack_result(std::uint32_t msgid, const msgpack::sbuffer &result) {
+    msgpack::sbuffer buffer = pack_result_header(msgid);
     buffer.write(result.data(), result.size());
     return buffer;
 }
