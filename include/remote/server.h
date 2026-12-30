@@ -127,7 +127,7 @@ public:
 
     boost::asio::ip::tcp::endpoint local_endpoint() const;
 
-    executor_type get_executor() const;
+    executor_type get_executor() const noexcept;
 
 private:
     void add_handler(std::string_view name, detail::procedure_handler &&handler);

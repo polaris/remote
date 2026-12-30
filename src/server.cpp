@@ -219,7 +219,7 @@ boost::asio::ip::tcp::endpoint server::local_endpoint() const {
     return impl_->local_endpoint();
 }
 
-server::executor_type server::get_executor() const {
+server::executor_type server::get_executor() const noexcept {
     return impl_->executor();
 }
 
