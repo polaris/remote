@@ -2,6 +2,7 @@
 #define REMOTE_ERROR_H
 
 #include <boost/system/error_code.hpp>
+#include <boost/system/error_condition.hpp>
 
 #include <format>
 #include <string>
@@ -26,10 +27,35 @@ enum class error {
     msgid_in_use = 9,       ///< The message id is still in use by a pending call.
 };
 
+/// Groups of errors that call for the same reaction, wherever the error came from: from remote,
+/// or from the operating system when a connection fails. Compare an error code against them:
+///
+///     catch (const boost::system::system_error &ex) {
+///         if (ex.code() == remote::condition::retryable) { … }
+///     }
+///
+/// A code can belong to several conditions, or to none.
+enum class condition {
+    /// Sending the call again may succeed: the connection failed, or there was no response in
+    /// time. Such a call may still have been executed; see `not_executed`.
+    retryable = 1,
+
+    /// The server did not execute the call: it was never sent, or the server rejected it before
+    /// running the procedure. A call that is retryable and not executed can be sent again even
+    /// if the procedure is not idempotent.
+    not_executed = 2,
+};
+
 const boost::system::error_category &error_category() noexcept;
+
+const boost::system::error_category &condition_category() noexcept;
 
 inline boost::system::error_code make_error_code(error e) noexcept {
     return {static_cast<int>(e), error_category()};
+}
+
+inline boost::system::error_condition make_error_condition(condition c) noexcept {
+    return {static_cast<int>(c), condition_category()};
 }
 
 }   // namespace remote
@@ -37,12 +63,24 @@ inline boost::system::error_code make_error_code(error e) noexcept {
 template<>
 struct boost::system::is_error_code_enum<remote::error> : std::true_type {};
 
+template<>
+struct boost::system::is_error_condition_enum<remote::condition> : std::true_type {};
+
 /// Formats an error as its message, for example "timed out". Accepts the format specification
 /// of a string, so `std::format("{:>12}", remote::error::timed_out)` aligns it.
 template<>
 struct std::formatter<remote::error> : std::formatter<std::string_view> {
     auto format(remote::error e, std::format_context &ctx) const {
         const std::string message = remote::make_error_code(e).message();
+        return std::formatter<std::string_view>::format(message, ctx);
+    }
+};
+
+/// Formats a condition as its message, for example "retryable".
+template<>
+struct std::formatter<remote::condition> : std::formatter<std::string_view> {
+    auto format(remote::condition c, std::format_context &ctx) const {
+        const std::string message = remote::make_error_condition(c).message();
         return std::formatter<std::string_view>::format(message, ctx);
     }
 };
