@@ -3,6 +3,7 @@
 
 #include "options.h"
 #include "procedure.h"
+#include "detail/unique_function.h"
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
@@ -11,7 +12,6 @@
 #include <msgpack.hpp>
 
 #include <concepts>
-#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -24,9 +24,10 @@ namespace remote {
 namespace detail {
 
 /// Converts the params array of a request into the procedure's arguments, then returns an
-/// awaitable that runs the handler and yields its serialized result.
-using procedure_handler =
-        std::function<boost::asio::awaitable<msgpack::sbuffer>(const msgpack::object &params)>;
+/// awaitable that runs the handler and yields its serialized result. It holds the handler
+/// itself: unlike std::function, it does not require a handler that can be copied, so the
+/// handler needs no shared_ptr around it.
+using procedure_handler = unique_function<boost::asio::awaitable<msgpack::sbuffer>(const msgpack::object &params)>;
 
 struct invalid_arguments : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -79,8 +80,10 @@ Tuple convert_arguments(const msgpack::object &params) {
     }
 }
 
+// `handler` points into the server's table of handlers, which is not changed after start() and
+// outlives every request.
 template<typename Result, typename Handler, typename Tuple>
-boost::asio::awaitable<msgpack::sbuffer> invoke(std::shared_ptr<Handler> handler, Tuple arguments) {
+boost::asio::awaitable<msgpack::sbuffer> invoke(Handler *handler, Tuple arguments) {
     using handler_result = decltype(std::apply(*handler, std::move(arguments)));
     msgpack::sbuffer packed;
     if constexpr (std::is_void_v<Result>) {
@@ -157,11 +160,10 @@ template<fixed_string Name, typename Result, typename... Args, typename Handler>
     requires handler_for<Handler, Result, Args...>
 void server::add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler) {
     using arguments = std::tuple<std::decay_t<Args>...>;
-    auto shared_handler = std::make_shared<Handler>(std::move(handler));
-    add_handler(proc.name(), [shared_handler](const msgpack::object &params) {
+    add_handler(proc.name(), [handler = std::move(handler)](const msgpack::object &params) mutable {
         // Arguments are converted eagerly so that conversion errors are reported as
         // invalid_arguments before the handler runs.
-        return detail::invoke<Result>(shared_handler, detail::convert_arguments<arguments>(params));
+        return detail::invoke<Result>(&handler, detail::convert_arguments<arguments>(params));
     });
 }
 
