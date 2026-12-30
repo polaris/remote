@@ -6,6 +6,8 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <boost/asio/as_tuple.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/experimental/parallel_group.hpp>
@@ -101,6 +103,10 @@ inline constexpr remote::procedure<"greet", std::string()> greet;
 inline constexpr remote::procedure<"subscribe", void()> subscribe;
 inline constexpr remote::procedure<"probe_client", bool()> probe_client;
 
+// wait_forever waits until it is cancelled; wait_cancelled reports whether it was.
+inline constexpr remote::procedure<"wait_forever", void()> wait_forever;
+inline constexpr remote::procedure<"wait_cancelled", bool()> wait_cancelled;
+
 // Served by the client.
 inline constexpr remote::procedure<"client_name", std::string()> client_name;
 inline constexpr remote::procedure<"on_event", void(int)> on_event;
@@ -181,6 +187,21 @@ struct fixture {
         server.add_procedure(api::greet, [](remote::context &ctx) { return greet_caller(ctx.peer()); });
         server.add_procedure(api::subscribe, [this](remote::context &ctx) { subscribers.push_back(ctx.peer()); });
         server.add_procedure(api::probe_client, [](remote::context &ctx) { return client_rejects_unknown(ctx.peer()); });
+        server.add_procedure(
+                api::wait_forever,
+                [this](remote::context &ctx)  // NOLINT(cppcoreguidelines-avoid-reference-coroutine-parameters)
+                -> asio::awaitable<void> {
+                    asio::steady_timer timer{co_await asio::this_coro::executor, std::chrono::hours{1}};
+                    const auto [ec] = co_await timer.async_wait(asio::as_tuple(asio::use_awaitable));
+                    cancelled_wait = ec == asio::error::operation_aborted && ctx.cancelled();
+                    cancellation_seen.cancel();
+                });
+        server.add_procedure(api::wait_cancelled, [this]() -> asio::awaitable<bool> {
+            if (!cancelled_wait) {
+                co_await cancellation_seen.async_wait(asio::as_tuple(asio::use_awaitable));
+            }
+            co_return cancelled_wait.value_or(false);
+        });
         client.add_procedure(api::client_name, [] { return std::string{"client"}; });
         client.add_procedure(api::on_event, [this](int value) {
             events.push_back(value);
@@ -233,6 +254,11 @@ struct fixture {
     // Events the client received; event_signal is cancelled for each.
     std::vector<int> events;
     asio::steady_timer event_signal{io, asio::steady_timer::time_point::max()};
+
+    // Whether the handler of wait_forever saw its wait cancelled and its context say so; set
+    // when it returns, and then cancellation_seen is cancelled.
+    std::optional<bool> cancelled_wait;
+    asio::steady_timer cancellation_seen{io, asio::steady_timer::time_point::max()};
 };
 
 boost::system::error_code error_of(const std::function<void()> &f) {
@@ -240,6 +266,17 @@ boost::system::error_code error_of(const std::function<void()> &f) {
         f();
     } catch (const boost::system::system_error &ex) {
         return ex.code();
+    }
+    return {};
+}
+
+boost::system::error_code code_of(const std::exception_ptr &ex) {
+    try {
+        if (ex) {
+            std::rethrow_exception(ex);
+        }
+    } catch (const boost::system::system_error &error) {
+        return error.code();
     }
     return {};
 }
@@ -715,6 +752,51 @@ TEST_CASE_METHOD(fixture, "calls through a peer fail once its connection is clos
           == remote::error::not_connected);
 }
 
+TEST_CASE_METHOD(fixture, "cancelling a call cancels its handler on the other side", "[client][server][cancel]") {
+    connect();
+
+    run([&]() -> asio::awaitable<void> {
+        asio::steady_timer timer{co_await asio::this_coro::executor, 20ms};
+        co_await (client.async_call(api::wait_forever(), asio::use_awaitable) || timer.async_wait(asio::use_awaitable));
+    }());
+    CHECK(run(client.async_call(api::wait_cancelled(), asio::use_awaitable)));
+}
+
+TEST_CASE_METHOD(fixture, "calls that time out cancel their handler", "[client][server][cancel]") {
+    connect();
+
+    CHECK(run(error_code_of(client.async_call(api::wait_forever().with_timeout(20ms), asio::use_awaitable)))
+          == remote::error::timed_out);
+    CHECK(run(client.async_call(api::wait_cancelled(), asio::use_awaitable)));
+}
+
+TEST_CASE_METHOD(fixture, "calls support partial cancellation", "[client][cancel]") {
+    connect();
+
+    asio::cancellation_signal signal;
+    std::optional<boost::system::error_code> outcome;
+    client.async_call(api::wait_forever(), asio::bind_cancellation_slot(signal.slot(), [&](const std::exception_ptr &ex) {
+                          outcome = code_of(ex);
+                      }));
+    // Messages are handled in order: once ping returns, the call waits for its response.
+    run(client.async_call(api::ping(), asio::use_awaitable));
+    signal.emit(asio::cancellation_type::partial);
+
+    CHECK(run(client.async_call(api::wait_cancelled(), asio::use_awaitable)));
+    CHECK(outcome == asio::error::operation_aborted);
+}
+
+TEST_CASE_METHOD(fixture, "handlers are cancelled when their connection is lost", "[server][cancel]") {
+    connect();
+    client.async_call(api::wait_forever(), [](const std::exception_ptr & /*ex*/) {});
+    // Messages are handled in order: once ping returns, the handler of wait_forever waits.
+    run(client.async_call(api::ping(), asio::use_awaitable));
+
+    client.close();
+    connect();
+    CHECK(run(client.async_call(api::wait_cancelled(), asio::use_awaitable)));
+}
+
 TEST_CASE_METHOD(fixture, "clients reject procedures added after connecting", "[client]") {
     connect();
 
@@ -895,8 +977,8 @@ TEST_CASE_METHOD(fixture, "message IDs of abandoned calls are not reused before 
         co_await remote::detail::client_test_access::set_next_msgid(client, 7);
         const auto ec = co_await error_code_of(
                 client.async_call(api::delay(100).with_timeout(10ms), asio::use_awaitable));
-        // The response to msgid 7 is still to come. A call that took msgid 7 now would receive
-        // it after 100 ms, instead of its own after 200 ms.
+        // The response to msgid 7 is still to come: the server sends it once it has cancelled the
+        // handler. A call that took msgid 7 now would receive it instead of its own.
         co_await remote::detail::client_test_access::set_next_msgid(client, 7);
         co_return std::tuple{ec, co_await client.async_call(api::delay(200), asio::use_awaitable)};
     }());

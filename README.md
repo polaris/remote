@@ -22,6 +22,7 @@ int sum = co_await client.async_call(add(1, 2));
 
 - **Type-safe procedures.** Arguments and results are checked at compile time. Any type msgpack can serialize is supported, including standard containers, `std::optional`, `std::tuple`, and custom structs via `MSGPACK_DEFINE`. Procedure names must be compile-time constants, such as string literals.
 - **Asio-native API.** Every asynchronous operation takes a completion token, so you can use `co_await`, futures, or callbacks. The API supports per-operation cancellation, including timeouts with `||`.
+- **Cancellation over the wire.** A call that is cancelled or times out cancels its handler on the other side.
 - **Asynchronous handlers.** A handler can return `boost::asio::awaitable<T>` and wait on I/O itself. Requests on one connection run concurrently, and their responses go out as each handler finishes.
 - **Pipelining.** Many calls can be in flight on one connection at the same time.
 - **Calls in both directions.** A client can serve procedures as well, and a handler can call the other side of its connection, for example to notify subscribers.
@@ -109,6 +110,27 @@ remote::client client{executor, {.call_timeout = std::chrono::seconds{5}}};
 ```cpp
 std::string report = co_await client.async_call(build_report("2026").with_timeout(std::chrono::minutes{2}));
 ```
+
+### Cancellation
+
+`async_call` supports terminal and partial cancellation. A cancelled call completes with `boost::asio::error::operation_aborted`. The client can go on making calls, but the server may have run the call, or part of it.
+
+When a call is cancelled or times out, the client tells the server with a `remote.cancel` notification, and the server cancels the handler: the operation the handler waits for fails with `operation_aborted`, and so does the next one it starts. A handler that returns an awaitable needs no code for that:
+
+```cpp
+server.add_procedure(build_report, [](std::string year) -> boost::asio::awaitable<std::string> {
+    std::string report;
+    for (int month = 1; month <= 12; ++month) {
+        // Once the call is cancelled, this throws operation_aborted, which ends the handler.
+        report += co_await render_month(year, month);
+    }
+    co_return report;
+});
+```
+
+`context::cancelled()` tells a handler whether its call was cancelled, for example to tell a cancellation from other failures. The server also cancels the handlers of a connection that was lost, since nobody receives their responses. Calls through a `peer` behave the same way, in the other direction.
+
+Other msgpack-rpc implementations ignore `remote.cancel` as a notification of an unknown procedure.
 
 ### Asynchronous handlers
 
@@ -236,6 +258,12 @@ notification  [2, method, params]
 ```
 
 On failure, the server sends `[code, message]` as the error object, where `code` is a value of `remote::error`. The client accepts any error object; errors from other msgpack-rpc implementations are reported as `procedure_failed`.
+
+Method names that start with `remote.` are reserved for extensions, which are notifications, so that other implementations can ignore them:
+
+```
+remote.cancel  [msgid]   the caller no longer waits for the response to msgid
+```
 
 ## Building
 

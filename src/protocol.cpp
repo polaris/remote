@@ -87,6 +87,22 @@ msgpack::sbuffer pack_request_header(std::uint32_t msgid, std::string_view metho
     return buffer;
 }
 
+std::optional<std::uint32_t> parse_cancel(const msgpack::object &params) {
+    if (!is_array(params) || params.via.array.size != 1 || !is_unsigned_integer(params.via.array.ptr[0])
+        || params.via.array.ptr[0].via.u64 > UINT32_MAX) {
+        return std::nullopt;
+    }
+    return static_cast<std::uint32_t>(params.via.array.ptr[0].via.u64);
+}
+
+msgpack::sbuffer pack_cancel(std::uint32_t msgid) {
+    msgpack::sbuffer buffer = pack_notification_header(cancel_method);
+    msgpack::packer<msgpack::sbuffer> packer{buffer};
+    packer.pack_array(1);
+    packer.pack(msgid);
+    return buffer;
+}
+
 msgpack::sbuffer pack_notification_header(std::string_view method) {
     msgpack::sbuffer buffer;
     msgpack::packer<msgpack::sbuffer> packer{buffer};

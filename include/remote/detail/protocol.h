@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <optional>
 #include <string_view>
 #include <variant>
 
@@ -19,6 +20,12 @@
 //
 // A successful response carries nil as error. A failed response produced by remote carries
 // [code, message] as error, where code is a value of remote::error.
+//
+// remote extends the protocol with notifications whose methods start with "remote.":
+//
+//   remote.cancel  [msgid]   the caller no longer waits for the response to msgid
+//
+// Other msgpack-rpc implementations ignore them as notifications of unknown procedures.
 
 namespace remote::detail {
 
@@ -62,6 +69,11 @@ struct outgoing_message {
 /// Throws boost::system::system_error with error::protocol_error if obj is not a valid message.
 message parse_message(const msgpack::object &obj);
 
+inline constexpr std::string_view cancel_method = "remote.cancel";
+
+/// The msgid of remote.cancel params, or nothing if they are not [msgid].
+std::optional<std::uint32_t> parse_cancel(const msgpack::object &params);
+
 // Messages are assembled from parts that have already been serialized: msgpack values are
 // self-delimiting, so a serialized value can follow a header as is, in the same buffer or in
 // the next buffer of a gathering write.
@@ -84,6 +96,8 @@ msgpack::sbuffer pack_notification(std::string_view method, const msgpack::sbuff
 msgpack::sbuffer pack_result(std::uint32_t msgid, const msgpack::sbuffer &result);
 
 msgpack::sbuffer pack_error(std::uint32_t msgid, error code, std::string_view text);
+
+msgpack::sbuffer pack_cancel(std::uint32_t msgid);
 
 /// Turns the error object of a response into the exception reported to the caller.
 std::exception_ptr make_exception(const msgpack::object &error);

@@ -47,6 +47,13 @@ public:
     /// not keep the connection alive.
     remote::peer peer() const;
 
+    /// True once the call has been cancelled: the caller cancelled it or gave up waiting, or the
+    /// connection was lost. A handler that returns an awaitable is cancelled through its
+    /// cancellation slot as well: the operation it waits for fails with
+    /// boost::asio::error::operation_aborted, and so does the next one it starts. Notifications
+    /// are never cancelled.
+    bool cancelled() const noexcept;
+
 private:
     friend struct detail::incoming_call;
 

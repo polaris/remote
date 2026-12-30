@@ -10,11 +10,15 @@ std::string_view context::method() const noexcept {
 }
 
 bool context::is_notification() const noexcept {
-    return !call_->msgid.has_value();
+    return call_->notification;
 }
 
 context::executor_type context::get_executor() const noexcept {
     return call_->strand;
+}
+
+bool context::cancelled() const noexcept {
+    return call_->cancelled;
 }
 
 remote::peer context::peer() const {

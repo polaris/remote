@@ -3,9 +3,12 @@
 #include <remote/error.h>
 
 #include <boost/asio/as_tuple.hpp>
+#include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/cancellation_state.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/deferred.hpp>
 #include <boost/asio/detached.hpp>
+#include <boost/asio/this_coro.hpp>
 #include <boost/scope/scope_exit.hpp>
 #include <boost/system/system_error.hpp>
 
@@ -44,12 +47,21 @@ void pending_call::complete() {
     signal.cancel();
 }
 
-incoming_call::incoming_call(session &owner, std::string_view method, std::optional<std::uint32_t> msgid)
+incoming_call::incoming_call(session &owner, msgpack::object_handle message, std::string_view method,
+                             msgpack::object params, std::optional<std::uint32_t> msgid)
         : owner{owner}
         , strand{owner.get_executor()}
+        , message{std::move(message)}
         , method{method}
-        , msgid{msgid}
+        , params{params}
+        , notification{!msgid.has_value()}
+        , msgid{msgid.value_or(0)}
         , context{*this} {
+}
+
+void incoming_call::cancel() {
+    cancelled = true;
+    cancellation.emit(boost::asio::cancellation_type::terminal);
 }
 
 session::session(boost::asio::any_io_executor strand, any_stream stream, std::shared_ptr<const handler_table> handlers,
@@ -72,6 +84,7 @@ boost::asio::awaitable<boost::system::error_code> session::run(std::shared_ptr<s
     }
     self->conn_->close();
     self->fail_pending_calls(reason);
+    self->cancel_incoming_calls();
     co_return reason;
 }
 
@@ -82,14 +95,44 @@ void session::dispatch(msgpack::object_handle handle) {
     if (const auto *resp = std::get_if<response>(&msg)) {
         on_response(*resp, std::move(handle));
     } else if (const auto *req = std::get_if<request>(&msg)) {
+        auto call = std::make_shared<incoming_call>(*this, std::move(handle), req->method, req->params, req->msgid);
+        // Registered right away: a remote.cancel for it may be the next message.
+        incoming_.try_emplace(req->msgid, call.get());
         // Each call runs in a coroutine of its own, so that a handler that waits does not hold up
-        // the calls behind it.
-        boost::asio::co_spawn(get_executor(), serve_request(shared_from_this(), *req, std::move(handle)),
-                              boost::asio::detached);
+        // the calls behind it. The cancellation slot of the coroutine refers to the call's signal,
+        // so the completion handler holds the call: it outlives the coroutine.
+        const boost::asio::cancellation_slot slot = call->cancellation.slot();
+        boost::asio::co_spawn(get_executor(), serve_request(shared_from_this(), call),
+                              boost::asio::bind_cancellation_slot(slot, [call](const std::exception_ptr & /*ex*/) {}));
     } else {
-        boost::asio::co_spawn(get_executor(),
-                              serve_notification(shared_from_this(), std::get<notification>(msg), std::move(handle)),
+        const auto &notif = std::get<notification>(msg);
+        if (notif.method == cancel_method) {
+            on_cancel(notif.params);
+            return;
+        }
+        boost::asio::co_spawn(get_executor(), serve_notification(shared_from_this(), notif, std::move(handle)),
                               boost::asio::detached);
+    }
+}
+
+void session::on_cancel(const msgpack::object &params) {
+    const auto msgid = parse_cancel(params);
+    if (!msgid) {
+        return;
+    }
+    // A request that has been answered is no longer registered.
+    if (const auto it = incoming_.find(*msgid); it != incoming_.end()) {
+        it->second->cancel();
+    }
+}
+
+void session::end_incoming(const incoming_call &call) noexcept {
+    if (call.notification) {
+        return;   // notifications are not registered
+    }
+    const auto it = incoming_.find(call.msgid);
+    if (it != incoming_.end() && it->second == &call) {
+        incoming_.erase(it);
     }
 }
 
@@ -114,34 +157,37 @@ void session::on_response(const response &resp, msgpack::object_handle handle) {
     call.complete();
 }
 
-boost::asio::awaitable<void> session::serve_request(std::shared_ptr<session> self, request req,
-                                                    [[maybe_unused]] msgpack::object_handle handle) {
-    incoming_call call{*self, req.method, req.msgid};
+boost::asio::awaitable<void> session::serve_request(std::shared_ptr<session> self,
+                                                    std::shared_ptr<incoming_call> call) {
+    // Once the response is on its way, there is nothing left to cancel.
+    const boost::scope::scope_exit unregister{[&] { self->end_incoming(*call); }};
+    const std::uint32_t msgid = call->msgid;
     outgoing_message response;
     try {
-        const auto it = self->handlers_->find(req.method);
+        const auto it = self->handlers_->find(call->method);
         if (it == self->handlers_->end()) {
-            response.header = pack_error(req.msgid, error::unknown_procedure,
-                                         "unknown procedure '" + std::string{req.method} + "'");
+            response.header = pack_error(msgid, error::unknown_procedure,
+                                         "unknown procedure '" + std::string{call->method} + "'");
         } else {
-            boost::asio::awaitable<msgpack::sbuffer> invocation = it->second(call.context, req.params);
+            boost::asio::awaitable<msgpack::sbuffer> invocation = it->second(call->context, call->params);
             // The result follows the header as the handler serialized it.
             msgpack::sbuffer result = co_await std::move(invocation);
-            response = {.header = pack_result_header(req.msgid), .payload = std::move(result)};
+            response = {.header = pack_result_header(msgid), .payload = std::move(result)};
         }
     } catch (const invalid_arguments &ex) {
-        response = {.header = pack_error(req.msgid, error::invalid_arguments, ex.what()), .payload = {}};
+        response = {.header = pack_error(msgid, error::invalid_arguments, ex.what()), .payload = {}};
     } catch (const std::exception &ex) {
-        response = {.header = pack_error(req.msgid, error::procedure_failed, ex.what()), .payload = {}};
+        response = {.header = pack_error(msgid, error::procedure_failed, ex.what()), .payload = {}};
     } catch (...) {
-        response = {.header = pack_error(req.msgid, error::procedure_failed, "unknown exception"), .payload = {}};
+        response = {.header = pack_error(msgid, error::procedure_failed, "unknown exception"), .payload = {}};
     }
+    // Even a cancelled request is answered: the response frees its msgid on the other side.
     self->conn_->send(std::move(response));
 }
 
 boost::asio::awaitable<void> session::serve_notification(std::shared_ptr<session> self, notification notif,
-                                                         [[maybe_unused]] msgpack::object_handle handle) {
-    incoming_call call{*self, notif.method, std::nullopt};
+                                                         msgpack::object_handle handle) {
+    incoming_call call{*self, std::move(handle), notif.method, notif.params, std::nullopt};
     try {
         const auto it = self->handlers_->find(notif.method);
         if (it != self->handlers_->end()) {
@@ -155,6 +201,9 @@ boost::asio::awaitable<void> session::serve_notification(std::shared_ptr<session
 boost::asio::awaitable<msgpack::object_handle> session::call(std::shared_ptr<session> self, std::string method,
                                                             msgpack::sbuffer params,
                                                             std::optional<std::chrono::milliseconds> timeout) {
+    // After a partial cancellation, too, the session stays usable for other calls. A cancellation
+    // requested before this point has made the co_await of this coroutine throw already.
+    co_await boost::asio::this_coro::reset_cancellation_state(boost::asio::enable_partial_cancellation());
     if (!self->is_open()) {
         throw boost::system::system_error{error::not_connected};
     }
@@ -167,6 +216,9 @@ boost::asio::awaitable<msgpack::object_handle> session::call(std::shared_ptr<ses
     if (!call.done) {
         auto [ec] = co_await call.signal.async_wait(boost::asio::as_tuple(boost::asio::deferred));
         if (!call.done) {
+            // Nobody waits for the response anymore: the other side may cancel the handler. The
+            // response still comes, and frees the msgid.
+            self->conn_->send({.header = pack_cancel(call.msgid), .payload = {}});
             throw boost::system::system_error{ec ? boost::asio::error::operation_aborted
                                              : make_error_code(error::timed_out)};
         }
@@ -217,6 +269,13 @@ void session::fail_pending_calls(const boost::system::error_code &reason) {
             call->error = std::make_exception_ptr(boost::system::system_error{reason});
             call->complete();
         }
+    }
+}
+
+void session::cancel_incoming_calls() {
+    // Cancelling does not resume a handler right away, so incoming_ does not change meanwhile.
+    for (const auto &[msgid, call] : incoming_) {
+        call->cancel();
     }
 }
 

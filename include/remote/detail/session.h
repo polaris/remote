@@ -10,11 +10,13 @@
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/system/error_code.hpp>
 
 #include <msgpack.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -44,17 +46,29 @@ struct pending_call {
 
 class session;
 
-/// A call that the other side makes, while this side serves it. It lives in the frame of the
-/// coroutine that serves it, which also owns the message that `method` refers to and holds the
-/// session.
+/// A call that the other side makes, while this side serves it. The coroutine that serves it
+/// holds the session.
 struct incoming_call {
-    incoming_call(session &owner, std::string_view method, std::optional<std::uint32_t> msgid);
+    /// For a notification, which has no msgid, pass std::nullopt.
+    incoming_call(session &owner, msgpack::object_handle message, std::string_view method, msgpack::object params,
+                  std::optional<std::uint32_t> msgid);
+
+    /// Cancels the handler: the asynchronous operation it waits for fails with
+    /// boost::asio::error::operation_aborted, and so does the next one it starts. Strand only.
+    void cancel();
 
     session &owner;
     const boost::asio::any_io_executor strand;
+    const msgpack::object_handle message;   // owns what method and params refer to
     const std::string_view method;
-    const std::optional<std::uint32_t> msgid;   // none for a notification
+    const msgpack::object params;
+    const bool notification;
+    const std::uint32_t msgid;   // 0 for a notification
     remote::context context;
+
+    // Bound to the coroutine that serves a request, so that it outlives that coroutine.
+    boost::asio::cancellation_signal cancellation;
+    std::atomic<bool> cancelled{false};
 };
 
 /// One connection, seen the same way from both of its ends: this side sends calls and receives
@@ -70,8 +84,9 @@ public:
 
     const boost::asio::any_io_executor &get_executor() const noexcept { return conn_->get_executor(); }
 
-    /// Reads and dispatches messages until the connection ends, then fails the calls that still
-    /// wait for a response. Returns why the connection ended. Spawn it on the strand.
+    /// Reads and dispatches messages until the connection ends. Then it fails the calls that
+    /// still wait for a response, and cancels the handlers that are still running, since nobody
+    /// receives their responses. Returns why the connection ended. Spawn it on the strand.
     static boost::asio::awaitable<boost::system::error_code> run(std::shared_ptr<session> self);
 
     bool is_open() const noexcept { return conn_->is_open(); }
@@ -80,6 +95,9 @@ public:
     /// out: after the given timeout, or else after the call_timeout of the options. Returns the
     /// handle that owns the result. Throws error::not_connected if the connection is closed.
     /// Must be awaited on the strand.
+    ///
+    /// Supports terminal and partial cancellation. A call that is cancelled or times out sends
+    /// remote.cancel, so that the other side cancels its handler.
     static boost::asio::awaitable<msgpack::object_handle> call(std::shared_ptr<session> self, std::string method,
                                                                msgpack::sbuffer params,
                                                                std::optional<std::chrono::milliseconds> timeout);
@@ -108,14 +126,21 @@ private:
 
     void on_response(const response &resp, msgpack::object_handle handle);
 
-    // `handle` owns the memory that the request or notification refers to.
-    static boost::asio::awaitable<void> serve_request(std::shared_ptr<session> self, request req,
-                                                      msgpack::object_handle handle);
+    static boost::asio::awaitable<void> serve_request(std::shared_ptr<session> self,
+                                                      std::shared_ptr<incoming_call> call);
 
+    // `handle` owns the memory that the notification refers to.
     static boost::asio::awaitable<void> serve_notification(std::shared_ptr<session> self, notification notif,
                                                            msgpack::object_handle handle);
 
+    /// Handles remote.cancel: cancels the handler of the request with the msgid in params.
+    void on_cancel(const msgpack::object &params);
+
+    void end_incoming(const incoming_call &call) noexcept;
+
     void fail_pending_calls(const boost::system::error_code &reason);
+
+    void cancel_incoming_calls();
 
     std::uint32_t allocate_msgid();
 
@@ -127,6 +152,10 @@ private:
     // to nullptr, of calls given up on whose responses are still to come.
     std::unordered_map<std::uint32_t, pending_call *> calls_;
     std::uint32_t next_msgid_ = 0;
+
+    // The requests from the other side whose handlers run, by msgid. A request that reuses the
+    // msgid of one that still runs is served all the same, but cannot be cancelled.
+    std::unordered_map<std::uint32_t, incoming_call *> incoming_;
 };
 
 }   // namespace remote::detail

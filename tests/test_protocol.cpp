@@ -7,6 +7,7 @@
 
 #include <boost/system/system_error.hpp>
 
+#include <cstdint>
 #include <string>
 #include <tuple>
 
@@ -76,6 +77,25 @@ TEST_CASE("notifications round-trip through the wire format", "[protocol]") {
     REQUIRE(notif != nullptr);
     CHECK(notif->method == "log");
     CHECK(notif->params.as<std::tuple<std::string>>() == std::tuple{std::string{"hello"}});
+}
+
+TEST_CASE("cancellations are notifications that carry the msgid", "[protocol][cancel]") {
+    const auto handle = unpack(remote::detail::pack_cancel(42));
+    const message msg = parse_message(handle.get());
+
+    const auto *notif = std::get_if<remote::detail::notification>(&msg);
+    REQUIRE(notif != nullptr);
+    CHECK(notif->method == remote::detail::cancel_method);
+    CHECK(remote::detail::parse_cancel(notif->params) == 42U);
+}
+
+TEST_CASE("malformed cancellations are ignored", "[protocol][cancel]") {
+    CHECK_FALSE(remote::detail::parse_cancel(unpack(std::tuple<>{}).get()));
+    CHECK_FALSE(remote::detail::parse_cancel(unpack(std::tuple{1, 2}).get()));
+    CHECK_FALSE(remote::detail::parse_cancel(unpack(std::tuple{-1}).get()));
+    CHECK_FALSE(remote::detail::parse_cancel(unpack(std::tuple{std::string{"1"}}).get()));
+    CHECK_FALSE(remote::detail::parse_cancel(unpack(std::tuple{std::uint64_t{1} << 32U}).get()));
+    CHECK_FALSE(remote::detail::parse_cancel(unpack(7).get()));
 }
 
 TEST_CASE("results are embedded into responses", "[protocol]") {
