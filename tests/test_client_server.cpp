@@ -1550,10 +1550,14 @@ TEST_CASE_METHOD(fixture, "calls skip message IDs that are still in use", "[clie
         // msgid 7 before the counter is set back.
         co_await remote::detail::client_test_access::set_next_msgid(client, 7);
         auto pending = client.async_call(api::delay(100), asio::use_awaitable);
-        auto next = [&]() -> asio::awaitable<int> {
-            co_await remote::detail::client_test_access::set_next_msgid(client, 7);
-            co_return co_await client.async_call(api::add(1, 2), asio::use_awaitable);
-        }();
+        // The lambda takes the client as a parameter rather than capturing it: the coroutine runs
+        // after the lambda, a temporary, is gone, and keeps only its parameters. The client
+        // outlives the coroutine.
+        // NOLINTNEXTLINE(cppcoreguidelines-avoid-reference-coroutine-parameters)
+        auto next = [](remote::client &c) -> asio::awaitable<int> {
+            co_await remote::detail::client_test_access::set_next_msgid(c, 7);
+            co_return co_await c.async_call(api::add(1, 2), asio::use_awaitable);
+        }(client);
         co_return co_await (std::move(pending) && std::move(next));
     }());
 
