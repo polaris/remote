@@ -7,7 +7,6 @@
 
 #include <cstdint>
 #include <exception>
-#include <string>
 #include <string_view>
 #include <variant>
 
@@ -29,12 +28,13 @@ enum class message_type : int {
     notification = 2,
 };
 
-// The msgpack::object members refer to the zone of the object_handle the message was parsed
-// from. They are valid only as long as that handle is alive.
+// The msgpack::object and std::string_view members refer to the zone of the object_handle the
+// message was parsed from, or to the read buffer that zone keeps alive. They are valid only as
+// long as that handle is alive.
 
 struct request {
     std::uint32_t msgid = 0;
-    std::string method;
+    std::string_view method;
     msgpack::object params;
 };
 
@@ -45,7 +45,7 @@ struct response {
 };
 
 struct notification {
-    std::string method;
+    std::string_view method;
     msgpack::object params;
 };
 

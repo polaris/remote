@@ -31,11 +31,12 @@ std::uint32_t parse_msgid(const msgpack::object &obj) {
     return static_cast<std::uint32_t>(obj.via.u64);
 }
 
-std::string parse_method(const msgpack::object &obj) {
+// The name is not copied: it refers to the message, which outlives the parsed result.
+std::string_view parse_method(const msgpack::object &obj) {
     if (!is_string(obj)) {
         throw_protocol_error("method name is not a string");
     }
-    return obj.as<std::string>();
+    return {obj.via.str.ptr, obj.via.str.size};
 }
 
 msgpack::object parse_params(const msgpack::object &obj) {

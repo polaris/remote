@@ -14,13 +14,31 @@
 #include <boost/system/system_error.hpp>
 
 #include <chrono>
+#include <cstddef>
+#include <functional>
 #include <mutex>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <variant>
 
 namespace remote {
 
 namespace detail {
+
+namespace {
+
+// Lets handlers_ be searched with the std::string_view that parse_message() yields, without
+// building a std::string for every request.
+struct transparent_string_hash {
+    using is_transparent = void;
+
+    std::size_t operator()(std::string_view name) const noexcept {
+        return std::hash<std::string_view>{}(name);
+    }
+};
+
+}   // namespace
 
 class server_impl : public std::enable_shared_from_this<server_impl> {
 public:
@@ -106,13 +124,12 @@ private:
                 message msg = parse_message(handle.get());
                 if (auto *req = std::get_if<request>(&msg)) {
                     // Each request runs in its own coroutine, so a handler that waits does not
-                    // hold up the requests behind it.
-                    boost::asio::co_spawn(conn->executor(),
-                                          handle_request(self, conn, std::move(*req), std::move(handle)),
+                    // hold up the requests behind it. Moving the handle moves only the pointer to
+                    // its zone, so the views in the request stay valid.
+                    boost::asio::co_spawn(conn->executor(), handle_request(self, conn, *req, std::move(handle)),
                                           boost::asio::detached);
                 } else if (auto *notif = std::get_if<notification>(&msg)) {
-                    boost::asio::co_spawn(conn->executor(),
-                                          handle_notification(self, std::move(*notif), std::move(handle)),
+                    boost::asio::co_spawn(conn->executor(), handle_notification(self, *notif, std::move(handle)),
                                           boost::asio::detached);
                 }
                 // Responses are ignored: the server never sends requests.
@@ -133,7 +150,8 @@ private:
         try {
             const auto it = self->handlers_.find(req.method);
             if (it == self->handlers_.end()) {
-                response = pack_error(req.msgid, error::unknown_procedure, "unknown procedure '" + req.method + "'");
+                response = pack_error(req.msgid, error::unknown_procedure,
+                                      "unknown procedure '" + std::string{req.method} + "'");
             } else {
                 boost::asio::awaitable<msgpack::sbuffer> invocation = it->second(req.params);
                 response = pack_result(req.msgid, co_await std::move(invocation));
@@ -167,7 +185,7 @@ private:
     bool started_ = false;
 
     // Written before start() only, read concurrently afterwards.
-    std::unordered_map<std::string, procedure_handler> handlers_;
+    std::unordered_map<std::string, procedure_handler, transparent_string_hash, std::equal_to<>> handlers_;
 
     std::mutex mutex_;
     bool stopped_ = false;
