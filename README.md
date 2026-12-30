@@ -166,7 +166,7 @@ Failures are thrown as `boost::system::system_error`. The error code tells you w
 | `remote::error::protocol_error` | The peer sent something that isn't msgpack-rpc. |
 | `remote::error::message_too_large` | A response exceeded one of the client's [message limits](#message-limits). A request that exceeds the server's limits closes the connection instead. |
 | `remote::error::timed_out` | No response within `remote::options::call_timeout`. The server may still have run the call. |
-| `remote::error::msgid_in_use` | The message ID of the call is already in use. |
+| `remote::error::msgid_in_use` | No longer reported: calls skip message IDs that are still in use. |
 | `boost::asio::error::*` | Transport errors, and `operation_aborted` for cancelled calls. |
 
 ## Message limits
@@ -280,6 +280,7 @@ target_link_libraries(app PRIVATE remote::remote)
 ## Design
 
 - **One strand per connection.** Each connection, on client and server, runs on its own strand. Its reads, writes and bookkeeping are serialized without locks. Handlers for different server connections can run in parallel if the `io_context` runs on several threads, so handlers that share state must synchronize. `kv_store` in the example shows one way, with a strand.
+- **One session per connection.** Client and server share the code that serves a connection. A session sends calls and matches the responses to them by message ID, and it runs the handlers for the calls it receives. It allocates message IDs on its strand, and skips those still in use. An ID stays in use until its response arrives, even after its call has been cancelled or has timed out, so a late response never reaches another call.
 - **Write queue.** While a write is in flight, outgoing messages wait in a queue. When the write completes, everything queued goes out together in one gathering write. Messages are not copied into one buffer for that: each message's header is packed for it, and the arguments or the result follow as they were serialized.
 - **Coroutines throughout.** The accept loop, connection read loops and each request are coroutines. A pending call waits on a timer that the response reader cancels, which also gives per-operation cancellation for free.
 - **Eager serialization.** `add(1, 2)` serializes the arguments immediately, so the arguments never need to outlive an asynchronous call.
@@ -299,7 +300,7 @@ The tour is also available as a [CodeTour](https://marketplace.visualstudio.com/
 ## Limitations
 
 - No backpressure: a peer that sends requests faster than it reads responses makes the server buffer them.
-- The client ignores requests and notifications sent by the server.
+- The client serves no procedures: it answers requests from the server with `unknown_procedure` and ignores notifications.
 
 ## License
 

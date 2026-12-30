@@ -24,7 +24,7 @@ enum class error {
     procedure_failed = 6,   ///< The procedure threw an exception.
     invalid_result = 7,     ///< The result cannot be converted to the declared result type.
     timed_out = 8,          ///< The operation did not complete within the configured timeout.
-    msgid_in_use = 9,       ///< The message id is still in use by a pending call.
+    msgid_in_use = 9,       ///< No longer reported: calls skip message ids that are still in use.
 };
 
 /// Groups of errors that call for the same reaction, wherever the error came from: from remote,

@@ -6,6 +6,7 @@
 #include "procedure.h"
 #include "transport.h"
 #include "detail/any_stream.h"
+#include "detail/handler.h"
 #include "detail/protocol.h"
 
 #include <boost/asio/any_io_executor.hpp>
@@ -18,21 +19,18 @@
 
 #include <msgpack.hpp>
 
-#include <atomic>
 #include <chrono>
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
 
 namespace remote {
 
 namespace detail {
 
-class connection;
+class session;
 
 /// Gives tests access to internals. Defined only by the tests.
 struct client_test_access;
@@ -48,8 +46,8 @@ public:
                                                 std::string service);
 
     template<typename Result>
-    static boost::asio::awaitable<Result> call(std::shared_ptr<client_impl> self, std::uint32_t msgid,
-                                               outgoing_message request,
+    static boost::asio::awaitable<Result> call(std::shared_ptr<client_impl> self, std::string method,
+                                               msgpack::sbuffer params,
                                                std::optional<std::chrono::milliseconds> timeout);
 
     void notify(outgoing_message notification);
@@ -59,8 +57,6 @@ public:
 
     void close();
 
-    std::uint32_t next_msgid() noexcept;
-
     const boost::asio::any_io_executor &executor() const noexcept { return executor_; }
 
     const boost::asio::any_io_executor &strand() const noexcept { return strand_; }
@@ -68,37 +64,31 @@ public:
 private:
     friend struct client_test_access;
 
-    struct pending_call;
-
-    static boost::asio::awaitable<void> receive_responses(std::shared_ptr<client_impl> self,
-                                                          std::shared_ptr<connection> conn);
-
-    static void replace_connection(const std::shared_ptr<client_impl> &self, any_stream stream);
+    static void replace_session(const std::shared_ptr<client_impl> &self, any_stream stream);
 
     /// Sends a request and waits for the response. Returns the handle that owns the result.
     static boost::asio::awaitable<msgpack::object_handle> transact(std::shared_ptr<client_impl> self,
-                                                                   std::uint32_t msgid,
-                                                                   outgoing_message request,
+                                                                   std::string method, msgpack::sbuffer params,
                                                                    std::optional<std::chrono::milliseconds> timeout);
-
-    void fail_pending_calls(const connection *conn, const boost::system::error_code &ec);
 
     const boost::asio::any_io_executor executor_;
     const boost::asio::any_io_executor strand_;
     const options options_;
-    std::atomic<std::uint32_t> next_msgid_{0};
+
+    // The procedures the client serves to the server: none, so requests from the server are
+    // answered with error::unknown_procedure.
+    const std::shared_ptr<const handler_table> handlers_;
 
     // Accessed on strand_ only.
-    std::shared_ptr<connection> connection_;
-    std::unordered_map<std::uint32_t, pending_call *> pending_calls_;
+    std::shared_ptr<session> session_;
 };
 
 template<typename Result>
-boost::asio::awaitable<Result> client_impl::call(std::shared_ptr<client_impl> self, std::uint32_t msgid,
-                                                 outgoing_message request,
+boost::asio::awaitable<Result> client_impl::call(std::shared_ptr<client_impl> self, std::string method,
+                                                 msgpack::sbuffer params,
                                                  std::optional<std::chrono::milliseconds> timeout) {
     const msgpack::object_handle result =
-            co_await transact(std::move(self), msgid, std::move(request), timeout);
+            co_await transact(std::move(self), std::move(method), std::move(params), timeout);
     if constexpr (!std::is_void_v<Result>) {
         try {
             co_return result.get().as<Result>();
@@ -208,13 +198,14 @@ void client::attach(Stream stream) {
 
 template<typename Result, typename Token>
 auto client::async_call(invocation<Result> call, Token &&token) {
-    const std::uint32_t msgid = impl_->next_msgid();
     const auto timeout = call.timeout();
-    // The header is packed for this call; the arguments follow it as they were serialized.
-    detail::outgoing_message request{.header = detail::pack_request_header(msgid, call.method()),
-                                     .payload = std::move(call).params()};
+    // The call starts on the strand, possibly after the invocation, and the string its method
+    // name refers to, are gone: the name is copied. The arguments are moved as they were
+    // serialized.
+    std::string method{call.method()};
     return boost::asio::co_spawn(impl_->strand(),
-                                 detail::client_impl::call<Result>(impl_, msgid, std::move(request), timeout),
+                                 detail::client_impl::call<Result>(impl_, std::move(method),
+                                                                   std::move(call).params(), timeout),
                                  std::forward<Token>(token));
 }
 

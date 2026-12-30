@@ -1,4 +1,5 @@
 #include <remote/remote.h>
+#include <remote/detail/session.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -37,8 +38,16 @@ namespace remote::detail {
 
 // Reaches into a client for tests; the friend declarations are in client.h.
 struct client_test_access {
-    static void set_next_msgid(client &c, std::uint32_t msgid) {
-        c.impl_->next_msgid_.store(msgid, std::memory_order_relaxed);
+    /// Sets the message ID that the next call on the client's connection tries first. The
+    /// message IDs are allocated on the client's strand, so it is set there, too.
+    static asio::awaitable<void> set_next_msgid(client &c, std::uint32_t msgid) {
+        return asio::co_spawn(c.impl_->strand(), set_on_strand(c.impl_, msgid), asio::use_awaitable);
+    }
+
+private:
+    static asio::awaitable<void> set_on_strand(std::shared_ptr<client_impl> impl, std::uint32_t msgid) {
+        impl->session_->set_next_msgid(msgid);
+        co_return;
     }
 };
 
@@ -706,20 +715,39 @@ TEST_CASE("with_timeout applies to blocking calls", "[client][timeout]") {
     CHECK(f.client.call(api::delay(300).with_timeout(1s)) == 300);
 }
 
-TEST_CASE_METHOD(fixture, "calls fail when their msgid is still in use", "[client]") {
+TEST_CASE_METHOD(fixture, "calls skip message IDs that are still in use", "[client]") {
     connect();
 
-    using outcome = std::tuple<int, boost::system::error_code>;
-    const auto [pending_result, clashing_error] = run([&]() -> asio::awaitable<outcome> {
-        // Simulates the counter wrapping around while a call is pending: both calls get msgid 7.
-        // The msgid is taken when async_call is called; the calls start when they are awaited.
-        remote::detail::client_test_access::set_next_msgid(client, 7);
+    const auto [pending_result, next_result] = run([&]() -> asio::awaitable<std::tuple<int, int>> {
+        // Simulates the counter wrapping around while a call is pending: the second call tries
+        // msgid 7 again. The calls start in order on the client's strand: the pending call takes
+        // msgid 7 before the counter is set back.
+        co_await remote::detail::client_test_access::set_next_msgid(client, 7);
         auto pending = client.async_call(api::delay(100), asio::use_awaitable);
-        remote::detail::client_test_access::set_next_msgid(client, 7);
-        auto clashing = client.async_call(api::add(1, 2), asio::use_awaitable);
-        co_return co_await (std::move(pending) && error_code_of(std::move(clashing)));
+        auto next = [&]() -> asio::awaitable<int> {
+            co_await remote::detail::client_test_access::set_next_msgid(client, 7);
+            co_return co_await client.async_call(api::add(1, 2), asio::use_awaitable);
+        }();
+        co_return co_await (std::move(pending) && std::move(next));
     }());
 
-    CHECK(clashing_error == remote::error::msgid_in_use);
-    CHECK(pending_result == 100);   // the pending call still receives its own result
+    CHECK(pending_result == 100);   // each call receives its own result
+    CHECK(next_result == 3);
+}
+
+TEST_CASE_METHOD(fixture, "message IDs of abandoned calls are not reused before their responses arrive", "[client]") {
+    connect();
+
+    const auto [timeout_error, result] = run([&]() -> asio::awaitable<std::tuple<boost::system::error_code, int>> {
+        co_await remote::detail::client_test_access::set_next_msgid(client, 7);
+        const auto ec = co_await error_code_of(
+                client.async_call(api::delay(100).with_timeout(10ms), asio::use_awaitable));
+        // The response to msgid 7 is still to come. A call that took msgid 7 now would receive
+        // it after 100 ms, instead of its own after 200 ms.
+        co_await remote::detail::client_test_access::set_next_msgid(client, 7);
+        co_return std::tuple{ec, co_await client.async_call(api::delay(200), asio::use_awaitable)};
+    }());
+
+    CHECK(timeout_error == remote::error::timed_out);
+    CHECK(result == 200);
 }

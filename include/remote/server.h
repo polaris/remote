@@ -5,7 +5,7 @@
 #include "procedure.h"
 #include "transport.h"
 #include "detail/any_stream.h"
-#include "detail/unique_function.h"
+#include "detail/handler.h"
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
@@ -13,99 +13,15 @@
 
 #include <msgpack.hpp>
 
-#include <concepts>
 #include <memory>
-#include <stdexcept>
-#include <string>
-#include <tuple>
-#include <type_traits>
+#include <string_view>
 #include <utility>
 
 namespace remote {
 
 namespace detail {
 
-/// Converts the params array of a request into the procedure's arguments, then returns an
-/// awaitable that runs the handler and yields its serialized result. It holds the handler
-/// itself: unlike std::function, it does not require a handler that can be copied, so the
-/// handler needs no shared_ptr around it.
-using procedure_handler = unique_function<boost::asio::awaitable<msgpack::sbuffer>(const msgpack::object &params)>;
-
-struct invalid_arguments : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
 class server_impl;
-
-template<typename T>
-struct is_awaitable : std::false_type {};
-
-template<typename T, typename Executor>
-struct is_awaitable<boost::asio::awaitable<T, Executor>> : std::true_type {};
-
-template<typename T>
-struct awaitable_value {
-    using type = T;
-};
-
-template<typename T, typename Executor>
-struct awaitable_value<boost::asio::awaitable<T, Executor>> {
-    using type = T;
-};
-
-template<typename Result, typename Value>
-concept returns = std::is_void_v<Result> || std::is_convertible_v<Value, Result>;
-
-}   // namespace detail
-
-/// Holds if Handler can serve a procedure with the given result and arguments: it can be called
-/// with the arguments, and it returns the result, or an awaitable of the result. If Result is
-/// void, whatever the handler returns is ignored.
-template<typename Handler, typename Result, typename... Args>
-concept handler_for =
-        std::invocable<Handler &, std::decay_t<Args>...>
-        && detail::returns<Result, typename detail::awaitable_value<
-                                           std::invoke_result_t<Handler &, std::decay_t<Args>...>>::type>;
-
-namespace detail {
-
-template<typename Tuple>
-Tuple convert_arguments(const msgpack::object &params) {
-    constexpr auto arity = std::tuple_size_v<Tuple>;
-    if (params.type != msgpack::type::ARRAY || params.via.array.size != arity) {
-        throw invalid_arguments{"expected " + std::to_string(arity) + " argument(s)"};
-    }
-    try {
-        return params.as<Tuple>();
-    } catch (const msgpack::type_error &) {
-        throw invalid_arguments{"argument type mismatch"};
-    }
-}
-
-// `handler` points into the server's table of handlers, which is not changed after start() and
-// outlives every request.
-template<typename Result, typename Handler, typename Tuple>
-boost::asio::awaitable<msgpack::sbuffer> invoke(Handler *handler, Tuple arguments) {
-    using handler_result = decltype(std::apply(*handler, std::move(arguments)));
-    msgpack::sbuffer packed;
-    if constexpr (std::is_void_v<Result>) {
-        if constexpr (is_awaitable<handler_result>::value) {
-            co_await std::apply(*handler, std::move(arguments));
-        } else {
-            std::apply(*handler, std::move(arguments));
-        }
-        msgpack::pack(packed, msgpack::type::nil_t{});
-    } else {
-        if constexpr (is_awaitable<handler_result>::value) {
-            const Result result = co_await std::apply(*handler, std::move(arguments));
-            msgpack::pack(packed, result);
-        } else {
-            const Result result = std::apply(*handler, std::move(arguments));
-            msgpack::pack(packed, result);
-        }
-    }
-    co_return packed;
-}
 
 }   // namespace detail
 
@@ -177,12 +93,7 @@ private:
 template<fixed_string Name, typename Result, typename... Args, typename Handler>
     requires handler_for<Handler, Result, Args...>
 void server::add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler) {
-    using arguments = std::tuple<std::decay_t<Args>...>;
-    add_handler(proc.name(), [handler = std::move(handler)](const msgpack::object &params) mutable {
-        // Arguments are converted eagerly so that conversion errors are reported as
-        // invalid_arguments before the handler runs.
-        return detail::invoke<Result>(&handler, detail::convert_arguments<arguments>(params));
-    });
+    add_handler(proc.name(), detail::make_handler<Result, Args...>(std::move(handler)));
 }
 
 template<async_stream Stream>
