@@ -1132,7 +1132,7 @@ TEST_CASE_METHOD(fixture, "a cancellation that crosses the response runs before 
     const auto handler_strand = asio::make_strand(io);
     asio::cancellation_signal signal;
     std::atomic<bool> pinged{false};
-    std::atomic<bool> released{false};
+    std::atomic<bool> client_strand_released{false};
     std::promise<boost::system::error_code> outcome;
 
     // The cancellation is emitted after the response has arrived, while the operation waits to
@@ -1153,10 +1153,10 @@ TEST_CASE_METHOD(fixture, "a cancellation that crosses the response runs before 
             wait_until(pinged);
             // Lets the client's strand finish its part of add, which may come after ping's.
             std::this_thread::sleep_for(20ms);
-            asio::post(client_strand, [&] { wait_until(released); });
+            asio::post(client_strand, [&] { wait_until(client_strand_released); });
             signal.emit(asio::cancellation_type::terminal);
             // Runs after the operation, which is queued on handler_strand already.
-            asio::post(handler_strand, [&] { released = true; });
+            asio::post(handler_strand, [&] { client_strand_released = true; });
         });
     });
     auto result = outcome.get_future();
