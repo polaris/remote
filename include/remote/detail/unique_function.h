@@ -5,6 +5,7 @@
 #include <concepts>
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -102,26 +103,49 @@ private:
         }
     }
 
+    // The functions of the tables are static member functions rather than lambdas: MSVC neither
+    // converts lambdas to function pointers in these constant initializers, nor finds the
+    // destructor of a template parameter that a lambda names.
+    template<typename T>
+    struct inline_functions {
+        static R invoke(void *storage, Args &&...args) {
+            return call(object<T>(storage), std::forward<Args>(args)...);
+        }
+
+        static void move(void *from, void *to) noexcept {
+            ::new (to) T(std::move(object<T>(from)));
+            std::destroy_at(&object<T>(from));
+        }
+
+        static void destroy(void *storage) noexcept { std::destroy_at(&object<T>(storage)); }
+    };
+
     template<typename T>
     static constexpr vtable inline_vtable{
-            .invoke = [](void *storage, Args &&...args) -> R {
-                return call(object<T>(storage), std::forward<Args>(args)...);
-            },
-            .move = [](void *from, void *to) noexcept {
-                ::new (to) T(std::move(object<T>(from)));
-                object<T>(from).~T();
-            },
-            .destroy = [](void *storage) noexcept { object<T>(storage).~T(); },
+            .invoke = &inline_functions<T>::invoke,
+            .move = &inline_functions<T>::move,
+            .destroy = &inline_functions<T>::destroy,
     };
 
     // The storage holds a pointer to the callable; moving the wrapper moves only the pointer.
     template<typename T>
+    struct heap_functions {
+        static R invoke(void *storage, Args &&...args) {
+            return call(*object<T *>(storage), std::forward<Args>(args)...);
+        }
+
+        static void move(void *from, void *to) noexcept { ::new (to) T *(object<T *>(from)); }
+
+        static void destroy(void *storage) noexcept {
+            delete object<T *>(storage);   // NOLINT(cppcoreguidelines-owning-memory): owned by the storage
+        }
+    };
+
+    template<typename T>
     static constexpr vtable heap_vtable{
-            .invoke = [](void *storage, Args &&...args) -> R {
-                return call(*object<T *>(storage), std::forward<Args>(args)...);
-            },
-            .move = [](void *from, void *to) noexcept { ::new (to) T *(object<T *>(from)); },
-            .destroy = [](void *storage) noexcept { delete object<T *>(storage); },   // NOLINT(cppcoreguidelines-owning-memory)
+            .invoke = &heap_functions<T>::invoke,
+            .move = &heap_functions<T>::move,
+            .destroy = &heap_functions<T>::destroy,
     };
 
     void *storage() const noexcept {
