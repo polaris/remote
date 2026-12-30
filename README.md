@@ -22,8 +22,9 @@ int sum = co_await client.async_call(add(1, 2));
 
 - **Type-safe procedures.** Arguments and results are checked at compile time. Any type msgpack can serialize is supported, including standard containers, `std::optional`, `std::tuple`, and custom structs via `MSGPACK_DEFINE`. Procedure names must be compile-time constants, such as string literals.
 - **Asio-native API.** Every asynchronous operation takes a completion token, so you can use `co_await`, futures, or callbacks. The API supports per-operation cancellation, including timeouts with `||`.
-- **Asynchronous handlers.** A server handler can return `boost::asio::awaitable<T>` and wait on I/O itself. Requests on one connection run concurrently, and their responses go out as each handler finishes.
+- **Asynchronous handlers.** A handler can return `boost::asio::awaitable<T>` and wait on I/O itself. Requests on one connection run concurrently, and their responses go out as each handler finishes.
 - **Pipelining.** Many calls can be in flight on one connection at the same time.
+- **Calls in both directions.** A client can serve procedures as well, and a handler can call the other side of its connection, for example to notify subscribers.
 - **Any byte stream.** TCP out of the box; Unix domain sockets, TLS streams and in-memory pipes through `server::serve` and `client::attach`.
 - **Interoperable.** The wire format is plain msgpack-rpc, so implementations in other languages can talk to it.
 - **Robust against bad input.** A malformed or oversized message closes only the offending connection.
@@ -135,7 +136,31 @@ server.add_procedure(log_line, [](remote::context &ctx, const std::string &line)
 });
 ```
 
-`method()` is the name of the procedure, `is_notification()` tells a notification from a request, and `get_executor()` returns the strand of the connection, which runs the handler. Whether a handler gets the context is decided at compile time from its signature. The context stays valid until the handler returns or, for a handler that returns an awaitable, until the awaitable completes.
+`method()` is the name of the procedure, `is_notification()` tells a notification from a request, and `get_executor()` returns the strand of the connection, which runs the handler. `peer()` returns the other side of the connection; see below. Whether a handler gets the context is decided at compile time from its signature. The context stays valid until the handler returns or, for a handler that returns an awaitable, until the awaitable completes.
+
+### Calls in both directions
+
+A client can serve procedures, too. It registers them before it connects. A handler on either side reaches the other side through the peer of its connection, which `context::peer()` returns, and it may keep the peer to call the other side later:
+
+```cpp
+inline constexpr remote::procedure<"subscribe", void()> subscribe;
+inline constexpr remote::procedure<"on_event", void(std::string)> on_event;
+
+// The client, before it connects:
+client.add_procedure(on_event, [](const std::string &event) { std::cout << event << '\n'; });
+
+// The server keeps the peers of its subscribers. Handlers of different connections can run on
+// different threads, so the list needs a mutex if the io_context runs on several threads.
+std::vector<remote::peer> subscribers;
+server.add_procedure(subscribe, [&](remote::context &ctx) { subscribers.push_back(ctx.peer()); });
+
+// Later:
+for (const remote::peer &subscriber : subscribers) {
+    subscriber.notify(on_event("disk full"));
+}
+```
+
+A peer has `async_call` and `notify`, like the client. It does not keep its connection alive: once the connection is closed, calls through the peer fail with `remote::error::not_connected`. A handler that calls the other side must await the result with `co_await` instead of blocking on it, because the response arrives on the strand that runs the handler.
 
 ## Transports
 
@@ -172,8 +197,8 @@ Failures are thrown as `boost::system::system_error`. The error code tells you w
 
 | Code | Meaning |
 |---|---|
-| `remote::error::not_connected` | The client has no open connection. |
-| `remote::error::unknown_procedure` | The server has no handler for the procedure. |
+| `remote::error::not_connected` | The client has no open connection, or the connection of a peer is closed. |
+| `remote::error::unknown_procedure` | The other side has no handler for the procedure. |
 | `remote::error::invalid_arguments` | The arguments don't match the handler's signature. |
 | `remote::error::procedure_failed` | The handler threw. `what()` contains its message. |
 | `remote::error::invalid_result` | The result doesn't convert to the declared result type. |
@@ -294,7 +319,7 @@ target_link_libraries(app PRIVATE remote::remote)
 ## Design
 
 - **One strand per connection.** Each connection, on client and server, runs on its own strand. Its reads, writes and bookkeeping are serialized without locks. Handlers for different server connections can run in parallel if the `io_context` runs on several threads, so handlers that share state must synchronize. `kv_store` in the example shows one way, with a strand.
-- **One session per connection.** Client and server share the code that serves a connection. A session sends calls and matches the responses to them by message ID, and it runs the handlers for the calls it receives. It allocates message IDs on its strand, and skips those still in use. An ID stays in use until its response arrives, even after its call has been cancelled or has timed out, so a late response never reaches another call.
+- **One session per connection.** Client and server share the code that serves a connection. A session sends calls and matches the responses to them by message ID, and it runs the handlers for the calls it receives. It allocates message IDs on its strand, and skips those still in use. An ID stays in use until its response arrives, even after its call has been cancelled or has timed out, so a late response never reaches another call. A `peer` refers to its session through a `weak_ptr`, so a handler that keeps one does not keep the connection alive, and no cycle of `shared_ptr`s can form.
 - **Write queue.** While a write is in flight, outgoing messages wait in a queue. When the write completes, everything queued goes out together in one gathering write. Messages are not copied into one buffer for that: each message's header is packed for it, and the arguments or the result follow as they were serialized.
 - **Coroutines throughout.** The accept loop, connection read loops and each request are coroutines. A pending call waits on a timer that the response reader cancels, which also gives per-operation cancellation for free.
 - **Eager serialization.** `add(1, 2)` serializes the arguments immediately, so the arguments never need to outlive an asynchronous call.
@@ -314,7 +339,6 @@ The tour is also available as a [CodeTour](https://marketplace.visualstudio.com/
 ## Limitations
 
 - No backpressure: a peer that sends requests faster than it reads responses makes the server buffer them.
-- The client serves no procedures: it answers requests from the server with `unknown_procedure` and ignores notifications.
 
 ## License
 

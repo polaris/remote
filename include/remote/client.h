@@ -8,6 +8,7 @@
 #include "detail/any_stream.h"
 #include "detail/handler.h"
 #include "detail/protocol.h"
+#include "detail/result.h"
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/async_result.hpp>
@@ -21,9 +22,10 @@
 
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
-#include <type_traits>
+#include <string_view>
 #include <utility>
 
 namespace remote {
@@ -52,6 +54,14 @@ public:
 
     void notify(outgoing_message notification);
 
+    /// Throws std::logic_error once the client has connected, or if a procedure with the same
+    /// name is already registered.
+    void add_handler(std::string_view name, procedure_handler &&handler);
+
+    /// Ends the registration of procedures: from the first connection on, every connection serves
+    /// the same ones. Thread-safe.
+    void freeze_handlers();
+
     /// Replaces the connection with one over the given stream. Thread-safe.
     void attach(any_stream stream);
 
@@ -66,8 +76,9 @@ private:
 
     static void replace_session(const std::shared_ptr<client_impl> &self, any_stream stream);
 
-    /// Sends a request and waits for the response. Returns the handle that owns the result.
-    static boost::asio::awaitable<msgpack::object_handle> transact(std::shared_ptr<client_impl> self,
+    /// Starts a call on the current connection and returns the awaitable that waits for the
+    /// response. Throws error::not_connected if there is none. Must be called on the strand.
+    static boost::asio::awaitable<msgpack::object_handle> transact(const std::shared_ptr<client_impl> &self,
                                                                    std::string method, msgpack::sbuffer params,
                                                                    std::optional<std::chrono::milliseconds> timeout);
 
@@ -75,9 +86,11 @@ private:
     const boost::asio::any_io_executor strand_;
     const options options_;
 
-    // The procedures the client serves to the server: none, so requests from the server are
-    // answered with error::unknown_procedure.
-    const std::shared_ptr<const handler_table> handlers_;
+    // The procedures the client serves: filled until the first connection, then moved into
+    // shared_handlers_, which every connection shares and nothing changes.
+    std::mutex handlers_mutex_;
+    handler_table handlers_;
+    std::shared_ptr<const handler_table> shared_handlers_;
 
     // Accessed on strand_ only.
     std::shared_ptr<session> session_;
@@ -87,20 +100,14 @@ template<typename Result>
 boost::asio::awaitable<Result> client_impl::call(std::shared_ptr<client_impl> self, std::string method,
                                                  msgpack::sbuffer params,
                                                  std::optional<std::chrono::milliseconds> timeout) {
-    const msgpack::object_handle result =
-            co_await transact(std::move(self), std::move(method), std::move(params), timeout);
-    if constexpr (!std::is_void_v<Result>) {
-        try {
-            co_return result.get().as<Result>();
-        } catch (const msgpack::type_error &) {
-            throw boost::system::system_error{error::invalid_result};
-        }
-    }
+    const msgpack::object_handle result = co_await transact(self, std::move(method), std::move(params), timeout);
+    co_return convert_result<Result>(result);
 }
 
 }   // namespace detail
 
-/// Connects to a msgpack-rpc server and calls procedures on it.
+/// Connects to a msgpack-rpc server and calls procedures on it. It can serve procedures to the
+/// server as well; see add_procedure().
 ///
 /// All member functions are thread-safe. Calls may be issued concurrently; they are pipelined
 /// over one connection and their responses may arrive in any order.
@@ -122,6 +129,16 @@ public:
 
     /// Closes the connection. Pending calls fail with boost::asio::error::operation_aborted.
     ~client();
+
+    /// Registers a handler for a procedure that the server can call, just like
+    /// server::add_procedure. A handler that takes a remote::context & first can call the server
+    /// back through context::peer().
+    ///
+    /// Must be called before the client connects. Throws std::logic_error if it has connected
+    /// or a procedure with the same name is already registered.
+    template<fixed_string Name, typename Result, typename... Args, typename Handler>
+        requires handler_for<Handler, Result, Args...>
+    void add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler);
 
     /// Connects to a server, replacing an existing connection.
     ///
@@ -178,14 +195,22 @@ private:
     std::shared_ptr<detail::client_impl> impl_;
 };
 
+template<fixed_string Name, typename Result, typename... Args, typename Handler>
+    requires handler_for<Handler, Result, Args...>
+void client::add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler) {
+    impl_->add_handler(proc.name(), detail::make_handler<Result, Args...>(std::move(handler)));
+}
+
 template<typename Token>
 auto client::async_connect(const boost::asio::ip::tcp::endpoint &endpoint, Token &&token) {
+    impl_->freeze_handlers();
     return boost::asio::co_spawn(impl_->strand(), detail::client_impl::connect(impl_, endpoint),
                                  std::forward<Token>(token));
 }
 
 template<typename Token>
 auto client::async_connect(std::string host, std::string service, Token &&token) {
+    impl_->freeze_handlers();
     return boost::asio::co_spawn(impl_->strand(),
                                  detail::client_impl::connect(impl_, std::move(host), std::move(service)),
                                  std::forward<Token>(token));

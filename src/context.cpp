@@ -1,5 +1,6 @@
 #include <remote/context.h>
 
+#include <remote/peer.h>
 #include <remote/detail/session.h>
 
 namespace remote {
@@ -14,6 +15,10 @@ bool context::is_notification() const noexcept {
 
 context::executor_type context::get_executor() const noexcept {
     return call_->strand;
+}
+
+remote::peer context::peer() const {
+    return remote::peer{call_->owner.weak_from_this(), call_->strand};
 }
 
 }   // namespace remote

@@ -42,11 +42,15 @@ struct pending_call {
     std::exception_ptr error;
 };
 
-/// A call that the other side makes, while this side serves it. It lives in the frame of the
-/// coroutine that serves it, which also owns the message that `method` refers to.
-struct incoming_call {
-    incoming_call(boost::asio::any_io_executor strand, std::string_view method, std::optional<std::uint32_t> msgid);
+class session;
 
+/// A call that the other side makes, while this side serves it. It lives in the frame of the
+/// coroutine that serves it, which also owns the message that `method` refers to and holds the
+/// session.
+struct incoming_call {
+    incoming_call(session &owner, std::string_view method, std::optional<std::uint32_t> msgid);
+
+    session &owner;
     const boost::asio::any_io_executor strand;
     const std::string_view method;
     const std::optional<std::uint32_t> msgid;   // none for a notification
@@ -72,15 +76,13 @@ public:
 
     bool is_open() const noexcept { return conn_->is_open(); }
 
-    /// Registers a call under a message ID that no other call of this session uses, and sends
-    /// the request: a header packed for that ID, followed by the params as they were
-    /// serialized.
-    void start_call(pending_call &call, std::string_view method, msgpack::sbuffer params);
-
-    /// Unregisters a call, which may or may not have been started. If its response has not
-    /// arrived, its message ID stays reserved until it does, so that the late response is not
-    /// taken for the response to another call.
-    void end_call(const pending_call &call) noexcept;
+    /// Calls a procedure on the other side and waits for the response, or until the call times
+    /// out: after the given timeout, or else after the call_timeout of the options. Returns the
+    /// handle that owns the result. Throws error::not_connected if the connection is closed.
+    /// Must be awaited on the strand.
+    static boost::asio::awaitable<msgpack::object_handle> call(std::shared_ptr<session> self, std::string method,
+                                                               msgpack::sbuffer params,
+                                                               std::optional<std::chrono::milliseconds> timeout);
 
     /// Sends a notification, packed with pack_notification_header().
     void notify(outgoing_message notification);
@@ -92,6 +94,16 @@ public:
     void set_next_msgid(std::uint32_t msgid) noexcept { next_msgid_ = msgid; }
 
 private:
+    /// Registers a call under a message ID that no other call of this session uses, and sends
+    /// the request: a header packed for that ID, followed by the params as they were
+    /// serialized.
+    void start_call(pending_call &call, std::string_view method, msgpack::sbuffer params);
+
+    /// Unregisters a call, which may or may not have been started. If its response has not
+    /// arrived, its message ID stays reserved until it does, so that the late response is not
+    /// taken for the response to another call.
+    void end_call(const pending_call &call) noexcept;
+
     void dispatch(msgpack::object_handle handle);
 
     void on_response(const response &resp, msgpack::object_handle handle);
@@ -109,6 +121,7 @@ private:
 
     const std::shared_ptr<connection> conn_;
     const std::shared_ptr<const handler_table> handlers_;
+    const std::chrono::milliseconds call_timeout_;
 
     // The message IDs in use: of the calls this side made that wait for a response, and, mapped
     // to nullptr, of calls given up on whose responses are still to come.

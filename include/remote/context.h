@@ -7,6 +7,8 @@
 
 namespace remote {
 
+class peer;
+
 namespace detail {
 
 struct incoming_call;
@@ -39,6 +41,11 @@ public:
 
     /// The strand of the connection that the call came in on. It runs the handler.
     executor_type get_executor() const noexcept;
+
+    /// The other side of the connection, to call its procedures: a server calls back the client
+    /// that called it, and a client the server. The peer may be kept after the call, but it does
+    /// not keep the connection alive.
+    remote::peer peer() const;
 
 private:
     friend struct detail::incoming_call;

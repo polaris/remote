@@ -96,10 +96,35 @@ inline constexpr remote::procedure<"call_info", std::tuple<std::string, bool, bo
 inline constexpr remote::procedure<"delayed_method", std::string(int)> delayed_method;
 inline constexpr remote::procedure<"record_kind", void(int)> record_kind;
 
+// Served by the server, they call the client back.
+inline constexpr remote::procedure<"greet", std::string()> greet;
+inline constexpr remote::procedure<"subscribe", void()> subscribe;
+inline constexpr remote::procedure<"probe_client", bool()> probe_client;
+
+// Served by the client.
+inline constexpr remote::procedure<"client_name", std::string()> client_name;
+inline constexpr remote::procedure<"on_event", void(int)> on_event;
+
 }   // namespace api
 
 // Throws if the test does not finish in time instead of hanging the test run.
 constexpr auto test_timeout = 10s;
+
+// Calls the client back from a server handler. The peer is taken by value: the coroutine outlives
+// the call to the handler that started it.
+asio::awaitable<std::string> greet_caller(remote::peer caller) {
+    co_return "hello " + co_await caller.async_call(api::client_name(), asio::use_awaitable);
+}
+
+// Whether the client answers a call to a procedure it does not serve with unknown_procedure.
+asio::awaitable<bool> client_rejects_unknown(remote::peer caller) {
+    try {
+        co_await caller.async_call(api::add(1, 2), asio::use_awaitable);
+    } catch (const boost::system::system_error &ex) {
+        co_return ex.code() == remote::error::unknown_procedure;
+    }
+    co_return false;
+}
 
 // Whether the caller runs on the strand that the context names.
 bool runs_on_strand_of(const remote::context &ctx) {
@@ -153,6 +178,14 @@ struct fixture {
         server.add_procedure(api::record_kind, [this](const remote::context &ctx, int value) {
             recorded.push_back(ctx.is_notification() ? value : -value);
         });
+        server.add_procedure(api::greet, [](remote::context &ctx) { return greet_caller(ctx.peer()); });
+        server.add_procedure(api::subscribe, [this](remote::context &ctx) { subscribers.push_back(ctx.peer()); });
+        server.add_procedure(api::probe_client, [](remote::context &ctx) { return client_rejects_unknown(ctx.peer()); });
+        client.add_procedure(api::client_name, [] { return std::string{"client"}; });
+        client.add_procedure(api::on_event, [this](int value) {
+            events.push_back(value);
+            event_signal.cancel();
+        });
         server.start();
     }
 
@@ -194,6 +227,12 @@ struct fixture {
     remote::server server;
     remote::client client;
     std::vector<int> recorded;
+
+    // Peers of the clients that called subscribe, kept by the server.
+    std::vector<remote::peer> subscribers;
+    // Events the client received; event_signal is cancelled for each.
+    std::vector<int> events;
+    asio::steady_timer event_signal{io, asio::steady_timer::time_point::max()};
 };
 
 boost::system::error_code error_of(const std::function<void()> &f) {
@@ -206,7 +245,8 @@ boost::system::error_code error_of(const std::function<void()> &f) {
 }
 
 // Completes with the error code of a call instead of throwing it.
-asio::awaitable<boost::system::error_code> error_code_of(asio::awaitable<int> call) {
+template<typename T>
+asio::awaitable<boost::system::error_code> error_code_of(asio::awaitable<T> call) {
     try {
         co_await std::move(call);
     } catch (const boost::system::system_error &ex) {
@@ -622,6 +662,71 @@ TEST_CASE_METHOD(fixture, "the context tells notifications from requests", "[ser
     client.notify(api::record_kind(1));
     run(client.async_call(api::record_kind(2), asio::use_awaitable));
     CHECK(recorded == std::vector{1, -2});
+}
+
+TEST_CASE_METHOD(fixture, "servers call back the client that called them", "[client][server][bidi]") {
+    connect();
+
+    CHECK(run(client.async_call(api::greet(), asio::use_awaitable)) == "hello client");
+}
+
+TEST_CASE_METHOD(fixture, "servers call clients through peers they kept", "[client][server][bidi]") {
+    connect();
+    run(client.async_call(api::subscribe(), asio::use_awaitable));
+    REQUIRE(subscribers.size() == 1);
+
+    CHECK(run(subscribers.front().async_call(api::client_name(), asio::use_awaitable)) == "client");
+    run([&]() -> asio::awaitable<void> {
+        subscribers.front().notify(api::on_event(42));
+        co_await event_signal.async_wait(asio::as_tuple(asio::use_awaitable));
+    }());
+    CHECK(events == std::vector{42});
+}
+
+TEST_CASE_METHOD(fixture, "peers of one connection compare equal", "[client][server][bidi]") {
+    connect();
+    run(client.async_call(api::subscribe(), asio::use_awaitable));
+    run(client.async_call(api::subscribe(), asio::use_awaitable));
+
+    remote::client other{io.get_executor()};
+    run(other.async_connect(server.local_endpoint(), asio::use_awaitable));
+    run(other.async_call(api::subscribe(), asio::use_awaitable));
+
+    REQUIRE(subscribers.size() == 3);
+    CHECK(subscribers[0] == subscribers[1]);
+    CHECK_FALSE(subscribers[0] == subscribers[2]);
+}
+
+TEST_CASE_METHOD(fixture, "clients answer calls to procedures they do not serve with unknown_procedure",
+                 "[client][bidi]") {
+    connect();
+
+    CHECK(run(client.async_call(api::probe_client(), asio::use_awaitable)));
+}
+
+TEST_CASE_METHOD(fixture, "calls through a peer fail once its connection is closed", "[server][bidi]") {
+    connect();
+    run(client.async_call(api::subscribe(), asio::use_awaitable));
+    REQUIRE(subscribers.size() == 1);
+
+    server.stop();
+    // The connection is closed on its strand before the call starts there.
+    CHECK(run(error_code_of(subscribers.front().async_call(api::client_name(), asio::use_awaitable)))
+          == remote::error::not_connected);
+}
+
+TEST_CASE_METHOD(fixture, "clients reject procedures added after connecting", "[client]") {
+    connect();
+
+    CHECK_THROWS_AS(client.add_procedure(api::ping, [] {}), std::logic_error);
+}
+
+TEST_CASE("clients reject a procedure registered twice", "[client]") {
+    asio::io_context io;
+    remote::client client{io.get_executor()};
+    client.add_procedure(api::ping, [] {});
+
+    CHECK_THROWS_AS(client.add_procedure(api::ping, [] {}), std::logic_error);
 }
 
 TEST_CASE_METHOD(fixture, "malformed input closes only the offending connection", "[server]") {

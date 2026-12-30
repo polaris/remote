@@ -5,6 +5,7 @@
 #include "context.h"
 #include "error.h"
 #include "options.h"
+#include "peer.h"
 #include "pipe.h"
 #include "procedure.h"
 #include "server.h"

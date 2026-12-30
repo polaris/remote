@@ -2,8 +2,11 @@
 
 #include <remote/error.h>
 
+#include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/deferred.hpp>
 #include <boost/asio/detached.hpp>
+#include <boost/scope/scope_exit.hpp>
 #include <boost/system/system_error.hpp>
 
 #include <exception>
@@ -12,6 +15,25 @@
 #include <variant>
 
 namespace remote::detail {
+
+namespace {
+
+// The point in time a call times out. Zero or negative means never. Timeouts too large to
+// add to the current time also mean never; adding them would overflow the time_point.
+std::chrono::steady_clock::time_point deadline_after(std::chrono::milliseconds timeout) {
+    using clock = std::chrono::steady_clock;
+    if (timeout <= std::chrono::milliseconds::zero()) {
+        return clock::time_point::max();
+    }
+    const auto now = clock::now();
+    // Compare in milliseconds: converting `timeout` to the clock's nanoseconds could overflow.
+    if (timeout >= std::chrono::duration_cast<std::chrono::milliseconds>(clock::time_point::max() - now)) {
+        return clock::time_point::max();
+    }
+    return now + timeout;
+}
+
+}   // namespace
 
 pending_call::pending_call(const boost::asio::any_io_executor &strand, std::chrono::steady_clock::time_point deadline)
         : signal{strand, deadline} {
@@ -22,9 +44,9 @@ void pending_call::complete() {
     signal.cancel();
 }
 
-incoming_call::incoming_call(boost::asio::any_io_executor strand, std::string_view method,
-                             std::optional<std::uint32_t> msgid)
-        : strand{std::move(strand)}
+incoming_call::incoming_call(session &owner, std::string_view method, std::optional<std::uint32_t> msgid)
+        : owner{owner}
+        , strand{owner.get_executor()}
         , method{method}
         , msgid{msgid}
         , context{*this} {
@@ -33,7 +55,8 @@ incoming_call::incoming_call(boost::asio::any_io_executor strand, std::string_vi
 session::session(boost::asio::any_io_executor strand, any_stream stream, std::shared_ptr<const handler_table> handlers,
                  const options &opts)
         : conn_{std::make_shared<connection>(std::move(stream), std::move(strand), opts)}
-        , handlers_{std::move(handlers)} {
+        , handlers_{std::move(handlers)}
+        , call_timeout_{opts.call_timeout} {
 }
 
 boost::asio::awaitable<boost::system::error_code> session::run(std::shared_ptr<session> self) {
@@ -93,7 +116,7 @@ void session::on_response(const response &resp, msgpack::object_handle handle) {
 
 boost::asio::awaitable<void> session::serve_request(std::shared_ptr<session> self, request req,
                                                     [[maybe_unused]] msgpack::object_handle handle) {
-    incoming_call call{self->get_executor(), req.method, req.msgid};
+    incoming_call call{*self, req.method, req.msgid};
     outgoing_message response;
     try {
         const auto it = self->handlers_->find(req.method);
@@ -118,7 +141,7 @@ boost::asio::awaitable<void> session::serve_request(std::shared_ptr<session> sel
 
 boost::asio::awaitable<void> session::serve_notification(std::shared_ptr<session> self, notification notif,
                                                          [[maybe_unused]] msgpack::object_handle handle) {
-    incoming_call call{self->get_executor(), notif.method, std::nullopt};
+    incoming_call call{*self, notif.method, std::nullopt};
     try {
         const auto it = self->handlers_->find(notif.method);
         if (it != self->handlers_->end()) {
@@ -127,6 +150,32 @@ boost::asio::awaitable<void> session::serve_notification(std::shared_ptr<session
     } catch (...) {  // NOLINT(bugprone-empty-catch): see below
         // Notifications have no response, so there is nobody to report the error to.
     }
+}
+
+boost::asio::awaitable<msgpack::object_handle> session::call(std::shared_ptr<session> self, std::string method,
+                                                            msgpack::sbuffer params,
+                                                            std::optional<std::chrono::milliseconds> timeout) {
+    if (!self->is_open()) {
+        throw boost::system::system_error{error::not_connected};
+    }
+
+    // A timeout set on the invocation overrides the default.
+    pending_call call{self->get_executor(), deadline_after(timeout.value_or(self->call_timeout_))};
+    const boost::scope::scope_exit unregister{[&] { self->end_call(call); }};
+    self->start_call(call, method, std::move(params));
+
+    if (!call.done) {
+        auto [ec] = co_await call.signal.async_wait(boost::asio::as_tuple(boost::asio::deferred));
+        if (!call.done) {
+            throw boost::system::system_error{ec ? boost::asio::error::operation_aborted
+                                             : make_error_code(error::timed_out)};
+        }
+    }
+    if (call.error) {
+        std::rethrow_exception(call.error);
+    }
+    // The result refers to the zone owned by the response handle.
+    co_return msgpack::object_handle{call.result, std::move(call.response.zone())};
 }
 
 void session::start_call(pending_call &call, std::string_view method, msgpack::sbuffer params) {
