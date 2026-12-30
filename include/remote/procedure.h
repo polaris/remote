@@ -6,10 +6,12 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <initializer_list>
 #include <iterator>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -35,7 +37,53 @@ struct fixed_string {
     char value[N]{};
 };
 
+/// Specialize as std::true_type for an aggregate that msgpack serializes through an adaptor you
+/// wrote, instead of through MSGPACK_DEFINE. remote cannot detect such adaptors.
+template<typename T>
+struct is_msgpack_adapted : std::false_type {};
+
 namespace detail {
+
+template<typename T>
+concept has_msgpack_members = requires(const T &cvalue, T &value, msgpack::packer<msgpack::sbuffer> &packer,
+                                       const msgpack::object &obj) {
+    cvalue.msgpack_pack(packer);
+    value.msgpack_unpack(obj);
+};
+
+template<typename T>
+struct is_std_array : std::false_type {};
+
+template<typename T, std::size_t N>
+struct is_std_array<std::array<T, N>> : std::true_type {};
+
+// Types that refer to memory they do not own. A result of such a type would refer to the
+// response after the client has released it.
+template<typename T>
+struct is_view : std::false_type {};
+
+template<typename Char, typename Traits>
+struct is_view<std::basic_string_view<Char, Traits>> : std::true_type {};
+
+template<typename T, std::size_t Extent>
+struct is_view<std::span<T, Extent>> : std::true_type {};
+
+template<>
+struct is_view<msgpack::object> : std::true_type {};
+
+template<>
+struct is_view<msgpack::type::raw_ref> : std::true_type {};
+
+template<>
+struct is_view<msgpack::type::ext_ref> : std::true_type {};
+
+/// Holds if converting From to To narrows, as converting a double to an int does. List
+/// initialization rejects narrowing conversions, which the requires-expression detects.
+template<typename From, typename To>
+concept narrowing = std::is_convertible_v<From, To> && !requires(From &&from) {
+    // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays, modernize-avoid-c-arrays)
+    std::type_identity_t<std::remove_cvref_t<To>[]>{std::forward<From>(from)};
+};
 
 consteval bool unique_names(std::initializer_list<std::string_view> names) {
     for (const auto *it = names.begin(); it != names.end(); ++it) {
@@ -47,6 +95,23 @@ consteval bool unique_names(std::initializer_list<std::string_view> names) {
 }
 
 }   // namespace detail
+
+/// Holds for types that msgpack can serialize, as far as remote can tell.
+///
+/// msgpack falls back to a type's members msgpack_pack and msgpack_unpack, which MSGPACK_DEFINE
+/// declares, when it has no adaptor for the type. That fallback fails in its body, not in its
+/// declaration, so a constraint cannot detect every type msgpack rejects. This concept rejects
+/// pointers, and aggregates without MSGPACK_DEFINE, which is the usual mistake.
+template<typename T>
+concept msgpack_serializable =
+        std::is_object_v<T> && !std::is_pointer_v<T> && !std::is_array_v<T>
+        && (!std::is_aggregate_v<T> || detail::is_std_array<T>::value || detail::has_msgpack_members<T>
+            || std::same_as<T, msgpack::type::nil_t> || is_msgpack_adapted<T>::value);
+
+/// Holds for types that can be the result of a procedure: void, or a serializable type that
+/// owns its data.
+template<typename T>
+concept procedure_result = std::is_void_v<T> || (msgpack_serializable<T> && !detail::is_view<T>::value);
 
 /// A call of a procedure with its arguments bound and serialized, ready to be sent by a client.
 template<typename Result>
@@ -96,6 +161,13 @@ class procedure;
 /// dangle.
 template<fixed_string Name, typename Result, typename... Args>
 class procedure<Name, Result(Args...)> {
+    // For a class template, a static_assert with a concept gives the clearest message: the
+    // compiler names the type and the requirement it fails.
+    static_assert(procedure_result<Result>,
+                  "the result must be void, or a type msgpack can serialize that owns its data");
+    static_assert((msgpack_serializable<std::remove_cvref_t<Args>> && ...),
+                  "every argument must be of a type msgpack can serialize");
+
 public:
     using result_type = Result;
 
@@ -110,6 +182,12 @@ public:
         (packer.pack(args), ...);
         return {name(), std::move(params)};
     }
+
+    /// Rejects arguments that would be narrowed, such as `add(1.5, 2)`. For such arguments
+    /// this template is a better match than the overload above, which would convert them.
+    template<typename... Ts>
+        requires(sizeof...(Ts) == sizeof...(Args) && (detail::narrowing<Ts, Args> || ...))
+    invocation<Result> operator()(Ts &&...) const = delete;
 };
 
 namespace detail {

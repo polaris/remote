@@ -1,24 +1,86 @@
 #include <remote/procedure.h>
+#include <remote/server.h>
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <boost/asio/awaitable.hpp>
+
+#include <array>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <vector>
 
 // Most of what this file tests happens at compile time. A requires-expression turns a call that
 // does not compile into false, so that static_assert can check that it does not compile.
 
 namespace {
 
+struct without_define {
+    int value = 0;
+};
+
+struct with_define {
+    int value = 0;
+    MSGPACK_DEFINE(value)
+};
+
 inline constexpr remote::procedure<"add", int(int, int)> add;
 inline constexpr remote::procedure<"echo", std::string(const std::string &)> echo;
 inline constexpr remote::procedure<"get", std::optional<std::string>(std::string)> get;
+
+template<typename Procedure, typename... Ts>
+concept callable_with = requires(const Procedure &proc, Ts &&... args) { proc(std::forward<Ts>(args)...); };
+
+template<typename Procedure, typename Handler>
+concept registrable = requires(remote::server &server, const Procedure &proc, Handler handler) {
+    server.add_procedure(proc, std::move(handler));
+};
 
 }   // namespace
 
 // The name is part of the type.
 static_assert(add.name() == "add");
 static_assert(!std::is_same_v<decltype(add), const remote::procedure<"sub", int(int, int)>>);
+
+// Arguments that convert without narrowing are accepted; narrowing ones are rejected.
+static_assert(callable_with<decltype(add), int, int>);
+static_assert(callable_with<decltype(add), short, char>);
+static_assert(!callable_with<decltype(add), double, int>);
+static_assert(!callable_with<decltype(add), int, long long>);
+static_assert(!callable_with<decltype(add), int>);
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays, modernize-avoid-c-arrays): the type of a string literal
+static_assert(callable_with<decltype(echo), const char (&)[6]>);
+static_assert(callable_with<decltype(echo), std::string>);
+static_assert(!callable_with<decltype(echo), std::string_view>);   // std::string's constructor is explicit
+
+// Types msgpack can serialize, as far as the concept can tell.
+static_assert(remote::msgpack_serializable<int>);
+static_assert(remote::msgpack_serializable<std::string>);
+static_assert(remote::msgpack_serializable<std::vector<with_define>>);
+static_assert(remote::msgpack_serializable<std::array<int, 3>>);
+static_assert(remote::msgpack_serializable<with_define>);
+static_assert(!remote::msgpack_serializable<without_define>);
+static_assert(!remote::msgpack_serializable<const char *>);
+static_assert(!remote::msgpack_serializable<void>);
+
+// Results must own their data: a view would refer to a response the client has released.
+static_assert(remote::procedure_result<void>);
+static_assert(remote::procedure_result<std::string>);
+static_assert(!remote::procedure_result<std::string_view>);
+static_assert(!remote::procedure_result<std::span<const int>>);
+static_assert(!remote::procedure_result<msgpack::object>);
+
+// Handlers are checked against the signature.
+static_assert(remote::handler_for<int (*)(int, int), int, int, int>);
+static_assert(remote::handler_for<boost::asio::awaitable<int> (*)(int, int), int, int, int>);
+static_assert(remote::handler_for<short (*)(int, int), int, int, int>);           // the result converts
+static_assert(!remote::handler_for<std::string (*)(int, int), int, int, int>);    // it does not convert
+static_assert(!remote::handler_for<int (*)(int), int, int, int>);                 // wrong arity
+static_assert(remote::handler_for<int (*)(const std::string &), void, const std::string &>);  // ignored
+static_assert(registrable<decltype(add), int (*)(int, int)>);
+static_assert(!registrable<decltype(add), std::string (*)(int, int)>);
 
 // A service rejects duplicate names.
 using example_service = remote::service<add, echo, get>;

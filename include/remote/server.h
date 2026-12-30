@@ -10,6 +10,7 @@
 
 #include <msgpack.hpp>
 
+#include <concepts>
 #include <functional>
 #include <memory>
 #include <stdexcept>
@@ -48,6 +49,22 @@ template<typename T, typename Executor>
 struct awaitable_value<boost::asio::awaitable<T, Executor>> {
     using type = T;
 };
+
+template<typename Result, typename Value>
+concept returns = std::is_void_v<Result> || std::is_convertible_v<Value, Result>;
+
+}   // namespace detail
+
+/// Holds if Handler can serve a procedure with the given result and arguments: it can be called
+/// with the arguments, and it returns the result, or an awaitable of the result. If Result is
+/// void, whatever the handler returns is ignored.
+template<typename Handler, typename Result, typename... Args>
+concept handler_for =
+        std::invocable<Handler &, std::decay_t<Args>...>
+        && detail::returns<Result, typename detail::awaitable_value<
+                                           std::invoke_result_t<Handler &, std::decay_t<Args>...>>::type>;
+
+namespace detail {
 
 template<typename Tuple>
 Tuple convert_arguments(const msgpack::object &params) {
@@ -117,6 +134,7 @@ public:
     /// Must be called before start(). Throws std::logic_error if the server has been started
     /// or a procedure with the same name is already registered.
     template<fixed_string Name, typename Result, typename... Args, typename Handler>
+        requires handler_for<Handler, Result, Args...>
     void add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler);
 
     /// Starts accepting connections. Throws std::logic_error if the server has been started.
@@ -136,15 +154,9 @@ private:
 };
 
 template<fixed_string Name, typename Result, typename... Args, typename Handler>
+    requires handler_for<Handler, Result, Args...>
 void server::add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler) {
     using arguments = std::tuple<std::decay_t<Args>...>;
-    static_assert(std::is_invocable_v<Handler &, std::decay_t<Args>...>,
-                  "handler cannot be called with the procedure's arguments");
-    using handler_result = std::invoke_result_t<Handler &, std::decay_t<Args>...>;
-    using value = detail::awaitable_value<handler_result>::type;
-    static_assert(std::is_void_v<Result> || std::is_convertible_v<value, Result>,
-                  "handler result is not convertible to the procedure's result type");
-
     auto shared_handler = std::make_shared<Handler>(std::move(handler));
     add_handler(proc.name(), [shared_handler](const msgpack::object &params) {
         // Arguments are converted eagerly so that conversion errors are reported as
