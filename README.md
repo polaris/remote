@@ -21,7 +21,7 @@ int sum = co_await client.async_call(add(1, 2));
 ## Features
 
 - **Type-safe procedures.** Arguments and results are checked at compile time. Any type msgpack can serialize is supported, including standard containers, `std::optional`, `std::tuple`, and custom structs via `MSGPACK_DEFINE`. Procedure names must be compile-time constants, such as string literals.
-- **Asio-native API.** Every asynchronous operation takes a completion token, so you can use `co_await`, futures, or callbacks. The API supports per-operation cancellation, including timeouts with `||`.
+- **Asio-native API.** Every asynchronous operation takes a completion token, so you can use `co_await`, futures, or callbacks. The API supports per-operation cancellation, including timeouts with `||`. Calls complete on the executor and allocate with the allocator associated with their completion handler.
 - **Cancellation over the wire.** A call that is cancelled or times out cancels its handler on the other side.
 - **Asynchronous handlers.** A handler can return `boost::asio::awaitable<T>` and wait on I/O itself. Requests on one connection run concurrently, and their responses go out as each handler finishes. A synchronous handler that blocks can run on a thread pool instead of the connection's strand.
 - **Pipelining.** Many calls can be in flight on one connection at the same time.
@@ -101,6 +101,8 @@ std::variant<int, std::monostate> result = co_await (client.async_call(add(1, 2)
 client.notify(log_event("started"));
 ```
 
+Like Asio's own operations, a call completes on the executor associated with its completion handler, for example a strand bound with `boost::asio::bind_executor`. It allocates what it needs with the handler's associated allocator, and frees it before it calls the handler. A callback without an associated executor runs on the client's strand.
+
 Use `call_timeout` when creating the client to give every call a deadline without wrapping each one. Calls that exceed it fail with `remote::error::timed_out`:
 
 ```cpp
@@ -115,7 +117,7 @@ std::string report = co_await client.async_call(build_report("2026").with_timeou
 
 ### Cancellation
 
-`async_call` supports terminal and partial cancellation. A cancelled call completes with `boost::asio::error::operation_aborted`. The client can go on making calls, but the server may have run the call, or part of it.
+`async_call` supports terminal and partial cancellation. A cancelled call completes with `boost::asio::error::operation_aborted`. The client can go on making calls, but the server may have run the call, or part of it. Total cancellation promises that an operation had no effect, which a call cannot promise once its request is sent, so it is ignored.
 
 When a call is cancelled or times out, the client tells the server with a `remote.cancel` notification, and the server cancels the handler: the operation the handler waits for fails with `operation_aborted`, and so does the next one it starts. A handler that returns an awaitable needs no code for that:
 
@@ -405,7 +407,8 @@ target_link_libraries(app PRIVATE remote::remote)
 - **Backpressure in the read loop.** A call from the other side holds its place among the calls in flight until the message that answers it leaves the write queue: the place is a small token that frees itself when destroyed, and the queued response carries it. The memory of the request is freed sooner, once the handler is done. At the limit, the read loop waits on a timer that never expires, and freeing a place cancels that wait. Because only the read loop delivers responses, it reads on while this side waits for some, and refuses the calls that find no place.
 - **Handlers on other executors.** For a handler registered with an executor, the coroutine that serves the call converts the arguments on the strand, then `co_spawn`s the part that calls the handler and serializes the result onto the executor, and awaits it. When that part is done, the awaiting coroutine resumes on the strand: a coroutine always resumes on its own executor. The call's cancellation slot is not passed on, since it would be signalled on the strand while the handler runs on the executor; the handler reads the atomic flag behind `context::cancelled()` instead.
 - **Graceful stop with the same parts.** A session that drains refuses every call, as if none found a place. A coroutine waits on another timer used as a signal until the last call in flight frees its place; since a place is freed only once the response has been written, every response is out by then. The connection then stops taking messages, writes what it has queued, and closes. `server::async_stop` is a coroutine spawned with the caller's completion token, so it supports every token, and cancellation through the token's cancellation slot.
-- **Coroutines throughout.** The accept loop, connection read loops and each request are coroutines. A pending call waits on a timer that the response reader cancels, which also gives per-operation cancellation for free.
+- **Coroutines for the loops.** The accept loop, the read loop of each connection and each call from the other side are coroutines.
+- **Calls as composed operations.** `async_call` is an operation composed with `async_compose` rather than a coroutine, so that it respects what its completion handler is associated with. Its state is allocated with the handler's associated allocator, and freed before the handler is called. The call starts on the connection's strand and waits there on a timer, which the reader cancels when the response arrives; it completes on the handler's associated executor, or the strand for a handler that has none. The operation itself runs only on that executor, since running it clears its cancellation slot, where a cancellation may arrive meanwhile; on the strand, it is carried along by handlers whose associated executor is the strand. A cancellation is forwarded to the strand, and the state is freed only once every forwarded cancellation has run there. While it waits, a call keeps the handler's executor busy. It starts right away when the caller runs on the strand already, so that a call that a handler makes goes out before what the handler sends after it.
 - **Eager serialization.** `add(1, 2)` serializes the arguments immediately, so the arguments never need to outlive an asynchronous call.
 - **Large values stay in the read buffer.** Strings, binaries and extension values of 64 KiB or more refer to the buffer they were read into; smaller ones are copied. A small value therefore never keeps a whole read buffer alive while its request is being handled.
 

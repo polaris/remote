@@ -49,15 +49,6 @@ void wake(boost::asio::steady_timer &signal) noexcept {
 
 }   // namespace
 
-pending_call::pending_call(const boost::asio::any_io_executor &strand, std::chrono::steady_clock::time_point deadline)
-        : signal{strand, deadline} {
-}
-
-void pending_call::complete() {
-    done = true;
-    signal.cancel();
-}
-
 incoming_call::incoming_call(session &owner_session, msgpack::object_handle message_handle,
                              std::string_view method_name, msgpack::object call_params,
                              std::optional<std::uint32_t> call_msgid)
@@ -300,42 +291,13 @@ boost::asio::awaitable<void> session::serve_notification(std::shared_ptr<session
     }
 }
 
-boost::asio::awaitable<msgpack::object_handle> session::call(std::shared_ptr<session> self, std::string method,
-                                                            msgpack::sbuffer params,
-                                                            std::optional<std::chrono::milliseconds> timeout) {
-    // After a partial cancellation, too, the session stays usable for other calls. A cancellation
-    // requested before this point has made the co_await of this coroutine throw already.
-    co_await boost::asio::this_coro::reset_cancellation_state(boost::asio::enable_partial_cancellation());
-    if (!self->is_open()) {
+void session::start_call(pending_call &call, std::string_view method, msgpack::sbuffer params,
+                         std::optional<std::chrono::milliseconds> timeout) {
+    if (!is_open()) {
         throw boost::system::system_error{error::not_connected};
     }
-
     // A timeout set on the invocation overrides the default.
-    pending_call call{self->get_executor(), deadline_after(timeout.value_or(self->call_timeout_))};
-    const boost::scope::scope_exit unregister{[&] { self->end_call(call); }};
-    self->start_call(call, method, std::move(params));
-    // A reader that paused at the limit of calls in flight must go on: only it can deliver
-    // the response.
-    self->wake_reader();
-
-    if (!call.done) {
-        auto [ec] = co_await call.signal.async_wait(boost::asio::as_tuple(boost::asio::deferred));
-        if (!call.done) {
-            // Nobody waits for the response anymore: the other side may cancel the handler. The
-            // response still comes, and frees the msgid.
-            self->conn_->send({.header = pack_cancel(call.msgid), .payload = {}});
-            throw boost::system::system_error{ec ? boost::asio::error::operation_aborted
-                                             : make_error_code(error::timed_out)};
-        }
-    }
-    if (call.error) {
-        std::rethrow_exception(call.error);
-    }
-    // The result refers to the zone owned by the response handle.
-    co_return msgpack::object_handle{call.result, std::move(call.response.zone())};
-}
-
-void session::start_call(pending_call &call, std::string_view method, msgpack::sbuffer params) {
+    call.signal.expires_at(deadline_after(timeout.value_or(call_timeout_)));
     const std::uint32_t msgid = allocate_msgid();
     outgoing_message request{.header = pack_request_header(msgid, method), .payload = std::move(params)};
     calls_.emplace(msgid, &call);
@@ -347,6 +309,20 @@ void session::start_call(pending_call &call, std::string_view method, msgpack::s
         calls_.erase(msgid);
         --waiting_calls_;
         throw;
+    }
+    // A reader that paused at the limit of calls in flight must go on: only it can deliver the
+    // response.
+    wake_reader();
+}
+
+void session::abandon_call(pending_call &call) noexcept {
+    end_call(call);
+    try {
+        // The response still comes, and frees the message ID.
+        conn_->send({.header = pack_cancel(call.msgid), .payload = {}});
+    } catch (...) {  // NOLINT(bugprone-empty-catch): see below
+        // Sending fails only when out of memory. The handler on the other side then runs to its
+        // end.
     }
 }
 

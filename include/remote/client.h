@@ -6,9 +6,9 @@
 #include "procedure.h"
 #include "transport.h"
 #include "detail/any_stream.h"
+#include "detail/call.h"
 #include "detail/handler.h"
 #include "detail/protocol.h"
-#include "detail/result.h"
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/async_result.hpp>
@@ -47,11 +47,6 @@ public:
     static boost::asio::awaitable<void> connect(std::shared_ptr<client_impl> self, std::string host,
                                                 std::string service);
 
-    template<typename Result>
-    static boost::asio::awaitable<Result> call(std::shared_ptr<client_impl> self, std::string method,
-                                               msgpack::sbuffer params,
-                                               std::optional<std::chrono::milliseconds> timeout);
-
     void notify(outgoing_message notification);
 
     /// Throws std::logic_error once the client has connected, or if a procedure with the same
@@ -71,16 +66,13 @@ public:
 
     const boost::asio::any_io_executor &strand() const noexcept { return strand_; }
 
+    /// The current connection, or nullptr. Strand only.
+    const std::shared_ptr<session> &current_session() const noexcept { return session_; }
+
 private:
     friend struct client_test_access;
 
     static void replace_session(const std::shared_ptr<client_impl> &self, any_stream stream);
-
-    /// Starts a call on the current connection and returns the awaitable that waits for the
-    /// response. Throws error::not_connected if there is none. Must be called on the strand.
-    static boost::asio::awaitable<msgpack::object_handle> transact(const std::shared_ptr<client_impl> &self,
-                                                                   std::string method, msgpack::sbuffer params,
-                                                                   std::optional<std::chrono::milliseconds> timeout);
 
     const boost::asio::any_io_executor executor_;
     const boost::asio::any_io_executor strand_;
@@ -95,14 +87,6 @@ private:
     // Accessed on strand_ only.
     std::shared_ptr<session> session_;
 };
-
-template<typename Result>
-boost::asio::awaitable<Result> client_impl::call(std::shared_ptr<client_impl> self, std::string method,
-                                                 msgpack::sbuffer params,
-                                                 std::optional<std::chrono::milliseconds> timeout) {
-    const msgpack::object_handle result = co_await transact(self, std::move(method), std::move(params), timeout);
-    co_return convert_result<Result>(result);
-}
 
 }   // namespace detail
 
@@ -175,8 +159,11 @@ public:
     /// std::move sends its arguments without copying them.
     ///
     /// Completion signature: void(std::exception_ptr, Result), or void(std::exception_ptr) if
-    /// Result is void. Supports per-operation cancellation; a cancelled call completes with
-    /// boost::asio::error::operation_aborted and its response is discarded.
+    /// Result is void. The call completes on the completion handler's associated executor, or
+    /// the client's strand for a handler that has none, and allocates with the handler's
+    /// associated allocator. Supports terminal and partial per-operation cancellation; a
+    /// cancelled call completes with boost::asio::error::operation_aborted and its response is
+    /// discarded.
     template<typename Result, typename Token = boost::asio::default_completion_token_t<executor_type>>
     auto async_call(invocation<Result> call, Token &&token = {});
 
@@ -242,10 +229,12 @@ auto client::async_call(invocation<Result> call, Token &&token) {
     // name refers to, are gone: the name is copied. The arguments are moved as they were
     // serialized.
     std::string method{call.method()};
-    return boost::asio::co_spawn(impl_->strand(),
-                                 detail::client_impl::call<Result>(impl_, std::move(method),
-                                                                   std::move(call).params(), timeout),
-                                 std::forward<Token>(token));
+    return detail::async_call<Result>({.target = {.client = impl_},
+                                       .strand = impl_->strand(),
+                                       .method = std::move(method),
+                                       .params = std::move(call).params(),
+                                       .timeout = timeout},
+                                      std::forward<Token>(token));
 }
 
 template<typename Result>

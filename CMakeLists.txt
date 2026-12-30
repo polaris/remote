@@ -51,6 +51,7 @@ if(REMOTE_CLANG_TIDY)
 endif()
 
 add_library(remote
+        src/call.cpp
         src/client.cpp
         src/connection.cpp
         src/context.cpp

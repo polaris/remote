@@ -2,13 +2,11 @@
 #define REMOTE_PEER_H
 
 #include "procedure.h"
+#include "detail/call.h"
 #include "detail/protocol.h"
-#include "detail/result.h"
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/async_result.hpp>
-#include <boost/asio/awaitable.hpp>
-#include <boost/asio/co_spawn.hpp>
 
 #include <msgpack.hpp>
 
@@ -25,21 +23,6 @@ class context;
 namespace detail {
 
 class session;
-
-/// Starts a call on the session, if it still exists and is open, and returns the awaitable that
-/// waits for the response. Throws error::not_connected otherwise. Must be called on the
-/// session's strand.
-boost::asio::awaitable<msgpack::object_handle> transact(const std::weak_ptr<session> &weak_session,
-                                                        std::string method, msgpack::sbuffer params,
-                                                        std::optional<std::chrono::milliseconds> timeout);
-
-template<typename Result>
-boost::asio::awaitable<Result> call_peer(std::weak_ptr<session> weak_session, std::string method,
-                                         msgpack::sbuffer params,
-                                         std::optional<std::chrono::milliseconds> timeout) {
-    const msgpack::object_handle result = co_await transact(weak_session, std::move(method), std::move(params), timeout);
-    co_return convert_result<Result>(result);
-}
 
 }   // namespace detail
 
@@ -90,10 +73,12 @@ auto peer::async_call(invocation<Result> call, Token &&token) const {
     const auto timeout = call.timeout();
     // Copied for the same reason as in client::async_call.
     std::string method{call.method()};
-    return boost::asio::co_spawn(strand_,
-                                 detail::call_peer<Result>(session_, std::move(method), std::move(call).params(),
-                                                           timeout),
-                                 std::forward<Token>(token));
+    return detail::async_call<Result>({.target = {.peer = session_},
+                                       .strand = strand_,
+                                       .method = std::move(method),
+                                       .params = std::move(call).params(),
+                                       .timeout = timeout},
+                                      std::forward<Token>(token));
 }
 
 template<typename Result>

@@ -6,7 +6,9 @@
 #include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <boost/asio/as_tuple.hpp>
+#include <boost/asio/bind_allocator.hpp>
 #include <boost/asio/bind_cancellation_slot.hpp>
+#include <boost/asio/bind_executor.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
@@ -15,9 +17,9 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/read.hpp>
 #include <boost/asio/steady_timer.hpp>
-#include <boost/asio/thread_pool.hpp>
 #include <boost/asio/strand.hpp>
 #include <boost/asio/this_coro.hpp>
+#include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/write.hpp>
 
@@ -25,14 +27,18 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 #include <variant>
 #include <vector>
 
@@ -49,6 +55,9 @@ struct client_test_access {
     static asio::awaitable<void> set_next_msgid(client &c, std::uint32_t msgid) {
         return asio::co_spawn(c.impl_->strand(), set_on_strand(c.impl_, msgid), asio::use_awaitable);
     }
+
+    /// The strand that the client's connections run on.
+    static asio::any_io_executor strand(const client &c) { return c.impl_->strand(); }
 
 private:
     static asio::awaitable<void> set_on_strand(std::shared_ptr<client_impl> impl, std::uint32_t msgid) {
@@ -104,6 +113,8 @@ inline constexpr remote::procedure<"record_kind", void(int)> record_kind;
 // Served by the server, they call the client back.
 inline constexpr remote::procedure<"greet", std::string()> greet;
 inline constexpr remote::procedure<"subscribe", void()> subscribe;
+// Calls on_event(1) on the client, then notifies it with on_event(2).
+inline constexpr remote::procedure<"call_then_notify", void()> call_then_notify;
 inline constexpr remote::procedure<"probe_client", bool()> probe_client;
 
 // track waits like delay, and records how many of its calls run at a time.
@@ -198,6 +209,11 @@ struct fixture {
         });
         server.add_procedure(api::greet, [](remote::context &ctx) { return greet_caller(ctx.peer()); });
         server.add_procedure(api::subscribe, [this](remote::context &ctx) { subscribers.push_back(ctx.peer()); });
+        server.add_procedure(api::call_then_notify, [](const remote::context &ctx) {
+            const remote::peer peer = ctx.peer();
+            peer.async_call(api::on_event(1), asio::detached);
+            peer.notify(api::on_event(2));
+        });
         server.add_procedure(api::probe_client, [](remote::context &ctx) { return client_rejects_unknown(ctx.peer()); });
         server.add_procedure(
                 api::wait_forever,
@@ -350,6 +366,98 @@ void run_until(asio::io_context &io, Done done) {
     while (!done() && io.run_one_for(test_timeout) != 0) {
     }
 }
+
+// Runs an io_context on threads of its own until destroyed. The server's pending accept keeps
+// run() busy meanwhile.
+class io_threads {
+public:
+    io_threads(asio::io_context &io, int count)
+            : io_{&io} {
+        io_->restart();
+        for (int i = 0; i < count; ++i) {
+            // std::thread rather than std::jthread: Apple's libc++ still marks jthread experimental.
+            threads_.emplace_back([this] { io_->run(); });
+        }
+    }
+
+    ~io_threads() {
+        io_->stop();   // stop first, so the joins cannot hang
+        for (std::thread &thread : threads_) {
+            thread.join();
+        }
+    }
+
+    io_threads(const io_threads &) = delete;
+    io_threads &operator=(const io_threads &) = delete;
+    io_threads(io_threads &&) = delete;
+    io_threads &operator=(io_threads &&) = delete;
+
+private:
+    asio::io_context *io_;
+    std::vector<std::thread> threads_;
+};
+
+// Emits a terminal cancellation on the strand, after as many more turns of it as given.
+void emit_after(const asio::strand<asio::io_context::executor_type> &strand, asio::cancellation_signal &signal,
+                int turns) {
+    if (turns == 0) {
+        signal.emit(asio::cancellation_type::terminal);
+    } else {
+        asio::post(strand, [&strand, &signal, turns] { emit_after(strand, signal, turns - 1); });
+    }
+}
+
+// Waits until the flag is set, for at most the test timeout. Returns whether it was set.
+bool wait_until(const std::atomic<bool> &flag) {
+    const auto give_up = std::chrono::steady_clock::now() + test_timeout;
+    while (!flag && std::chrono::steady_clock::now() < give_up) {
+        std::this_thread::sleep_for(1ms);
+    }
+    return flag;
+}
+
+// Counts what an allocator allocates, how much of it is still allocated, and how many of the
+// allocations hold the state of a call.
+struct allocation_counts {
+    std::size_t allocations = 0;
+    std::size_t live = 0;
+    std::size_t call_states = 0;
+};
+
+template<typename T>
+struct counting_allocator {
+    using value_type = T;
+
+    explicit counting_allocator(allocation_counts &c) noexcept
+            : counts{&c} {
+    }
+
+    template<typename U>
+    counting_allocator(const counting_allocator<U> &other) noexcept  // NOLINT(google-explicit-constructor)
+            : counts{other.counts} {
+    }
+
+    T *allocate(std::size_t n) {
+        ++counts->allocations;
+        ++counts->live;
+        if constexpr (std::is_base_of_v<remote::detail::call_state, T>) {
+            ++counts->call_states;
+        }
+        return std::allocator<T>{}.allocate(n);
+    }
+
+    void deallocate(T *p, std::size_t n) noexcept {
+        --counts->live;
+        std::allocator<T>{}.deallocate(p, n);
+    }
+
+    template<typename U>
+    bool operator==(const counting_allocator<U> &other) const noexcept {
+        return counts == other.counts;
+    }
+
+    allocation_counts *counts;
+};
 
 boost::system::error_code send_raw(fixture &f, const std::vector<std::uint8_t> &bytes) {
     return f.run([&]() -> asio::awaitable<boost::system::error_code> {
@@ -843,6 +951,222 @@ TEST_CASE_METHOD(fixture, "calls support partial cancellation", "[client][cancel
 
     CHECK(run(client.async_call(api::wait_cancelled(), asio::use_awaitable)));
     CHECK(outcome == asio::error::operation_aborted);
+}
+
+TEST_CASE_METHOD(fixture, "calls ignore total cancellation", "[client][cancel]") {
+    connect();
+
+    asio::cancellation_signal signal;
+    std::optional<int> result;
+    client.async_call(api::delay(50), asio::bind_cancellation_slot(signal.slot(), [&](const std::exception_ptr &ex, int ms) {
+                          CHECK(!ex);
+                          result = ms;
+                      }));
+    // Total cancellation promises that the operation had no effect, which a call cannot promise
+    // once its request is sent.
+    signal.emit(asio::cancellation_type::total);
+    run_until(io, [&] { return result.has_value(); });
+    CHECK(result == 50);
+}
+
+TEST_CASE_METHOD(fixture, "calls complete on the executor associated with their completion handler",
+                 "[client][bidi][compose]") {
+    connect();
+    const auto other = asio::make_strand(io);
+    std::optional<bool> on_other;
+
+    SECTION("calls from a client") {
+        client.async_call(api::add(1, 2), asio::bind_executor(other, [&](const std::exception_ptr &ex, int sum) {
+                              CHECK(!ex);
+                              CHECK(sum == 3);
+                              on_other = other.running_in_this_thread();
+                          }));
+    }
+
+    SECTION("calls through a peer") {
+        run(client.async_call(api::subscribe(), asio::use_awaitable));
+        REQUIRE(subscribers.size() == 1);
+        subscribers.front().async_call(api::client_name(), asio::bind_executor(other, [&](const std::exception_ptr &ex,
+                                                                                          const std::string &name) {
+                                           CHECK(!ex);
+                                           CHECK(name == "client");
+                                           on_other = other.running_in_this_thread();
+                                       }));
+    }
+
+    run_until(io, [&] { return on_other.has_value(); });
+    CHECK(on_other == true);
+}
+
+TEST_CASE_METHOD(fixture, "calls allocate with the allocator associated with their completion handler",
+                 "[client][compose]") {
+    allocation_counts counts;
+    std::optional<std::size_t> live_in_handler;
+    std::optional<boost::system::error_code> outcome;
+    const auto handler = asio::bind_allocator(counting_allocator<void>{counts},
+                                              [&](const std::exception_ptr &ex, int /*sum*/) {
+                                                  outcome = code_of(ex);
+                                                  live_in_handler = counts.live;
+                                              });
+
+    SECTION("calls that get a response") {
+        connect();
+        client.async_call(api::add(1, 2), handler);
+        run_until(io, [&] { return outcome.has_value(); });
+        CHECK(outcome == boost::system::error_code{});
+    }
+
+    SECTION("calls that fail right away") {
+        client.async_call(api::add(1, 2), handler);
+        run_until(io, [&] { return outcome.has_value(); });
+        CHECK(outcome == remote::error::not_connected);
+    }
+
+    CHECK(counts.call_states == 1);
+    // Memory from the allocator is freed before the handler is called, so that it can reuse it.
+    CHECK(live_in_handler == 0);
+}
+
+TEST_CASE_METHOD(fixture, "calls that fail right away do not complete before async_call returns", "[client][compose]") {
+    // The client is not connected, so every call fails right away. The second call starts from
+    // the handler of the first, which runs on the client's strand: the call starts right there,
+    // inside async_call, and still must not complete there.
+    bool returned = false;
+    std::optional<bool> completed_early;
+    client.async_call(api::add(1, 2), [&](const std::exception_ptr & /*ex*/, int /*sum*/) {
+        client.async_call(api::add(3, 4), [&](const std::exception_ptr &ex, int /*sum*/) {
+            CHECK(code_of(ex) == remote::error::not_connected);
+            completed_early = !returned;
+        });
+        returned = true;
+    });
+    run_until(io, [&] { return completed_early.has_value(); });
+    CHECK(completed_early == false);
+}
+
+TEST_CASE_METHOD(fixture, "a call that a handler makes goes out before what the handler sends after it",
+                 "[server][bidi][compose]") {
+    connect();
+    // The handler runs on the strand of its connection, so the call starts right there.
+    run(client.async_call(api::call_then_notify(), asio::use_awaitable));
+    run_until(io, [&] { return events.size() == 2; });
+    CHECK(events == std::vector{1, 2});
+}
+
+TEST_CASE_METHOD(fixture, "calls keep the executor of their completion handler busy", "[client][compose]") {
+    connect();
+    const io_threads threads{io, 1};
+
+    // Nothing but the call gives the other io_context work: run_for() returns once the handler
+    // has run, and not before.
+    asio::io_context other;
+    std::optional<int> sum;
+    client.async_call(api::add(1, 2), asio::bind_executor(other, [&](const std::exception_ptr &ex, int value) {
+                          CHECK(!ex);
+                          sum = value;
+                      }));
+    other.run_for(test_timeout);
+    CHECK(sum == 3);
+}
+
+TEST_CASE_METHOD(fixture, "cancellations that race with responses are safe", "[client][cancel][compose]") {
+    connect();
+
+    // Each call completes on a strand of its own, where its cancellation is emitted, as Asio
+    // requires. Some are emitted right after the call starts, some a turn or two of the strand
+    // later, while the call waits or after it has completed: the threads decide.
+    struct racer {
+        explicit racer(asio::io_context &io)
+                : strand{asio::make_strand(io)} {
+        }
+
+        asio::strand<asio::io_context::executor_type> strand;
+        asio::cancellation_signal signal;
+    };
+    constexpr int calls = 3000;
+    std::vector<std::unique_ptr<racer>> racers;
+    racers.reserve(calls);
+    for (int i = 0; i < calls; ++i) {
+        racers.push_back(std::make_unique<racer>(io));
+    }
+
+    std::atomic<int> succeeded{0};
+    std::atomic<int> aborted{0};
+    std::atomic<int> failed{0};
+    std::atomic<int> remaining{calls};
+    std::promise<void> all_done;
+    {
+        const io_threads threads{io, 3};
+        for (int i = 0; i < calls; ++i) {
+            racer &r = *racers[static_cast<std::size_t>(i)];
+            asio::dispatch(r.strand, [&, i] {
+                client.async_call(
+                        api::add(i, 1),
+                        asio::bind_cancellation_slot(
+                                r.signal.slot(), asio::bind_executor(r.strand, [&, i](const std::exception_ptr &ex, int sum) {
+                                    if (!ex) {
+                                        ++(sum == i + 1 ? succeeded : failed);
+                                    } else {
+                                        ++(code_of(ex) == asio::error::operation_aborted ? aborted : failed);
+                                    }
+                                    if (--remaining == 0) {
+                                        all_done.set_value();
+                                    }
+                                })));
+                emit_after(r.strand, r.signal, i % 3);
+            });
+        }
+        REQUIRE(all_done.get_future().wait_for(test_timeout) == std::future_status::ready);
+    }
+    CHECK(succeeded + aborted == calls);
+    CHECK(failed == 0);
+}
+
+TEST_CASE_METHOD(fixture, "a cancellation that crosses the response runs before the call's state is freed",
+                 "[client][cancel][compose]") {
+    connect();
+    const io_threads threads{io, 3};
+    const asio::any_io_executor client_strand = remote::detail::client_test_access::strand(client);
+    const auto handler_strand = asio::make_strand(io);
+    asio::cancellation_signal signal;
+    std::atomic<bool> pinged{false};
+    std::atomic<bool> released{false};
+    std::promise<boost::system::error_code> outcome;
+
+    // The cancellation is emitted after the response has arrived, while the operation waits to
+    // complete on handler_strand, and it is forwarded to the client's strand, which is kept
+    // busy. So the forwarded cancellation has not run when the operation would free the state.
+    asio::dispatch(handler_strand, [&] {
+        client.async_call(api::add(1, 2),
+                          asio::bind_cancellation_slot(
+                                  signal.slot(), asio::bind_executor(handler_strand, [&](const std::exception_ptr &ex,
+                                                                                         int /*sum*/) {
+                                      outcome.set_value(code_of(ex));
+                                  })));
+        // Its response arrives after the response to add.
+        client.async_call(api::ping(), [&](const std::exception_ptr & /*ex*/) { pinged = true; });
+        // Holds handler_strand until the response to add has arrived, so that the operation
+        // waits behind this to complete.
+        asio::post(handler_strand, [&] {
+            wait_until(pinged);
+            // Lets the client's strand finish its part of add, which may come after ping's.
+            std::this_thread::sleep_for(20ms);
+            asio::post(client_strand, [&] { wait_until(released); });
+            signal.emit(asio::cancellation_type::terminal);
+            // Runs after the operation, which is queued on handler_strand already.
+            asio::post(handler_strand, [&] { released = true; });
+        });
+    });
+    auto result = outcome.get_future();
+    REQUIRE(result.wait_for(test_timeout) == std::future_status::ready);
+    // The response came first, so the call succeeded.
+    CHECK(result.get() == boost::system::error_code{});
+
+    // The variables above go only once the client's strand has run what was queued on it, the
+    // forwarded cancellation included.
+    std::promise<void> drained;
+    asio::post(client_strand, [&] { drained.set_value(); });
+    CHECK(drained.get_future().wait_for(test_timeout) == std::future_status::ready);
 }
 
 TEST_CASE_METHOD(fixture, "handlers are cancelled when their connection is lost", "[server][cancel]") {

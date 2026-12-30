@@ -2,6 +2,7 @@
 #define REMOTE_DETAIL_SESSION_H
 
 #include "any_stream.h"
+#include "call.h"
 #include "connection.h"
 #include "handler.h"
 #include "protocol.h"
@@ -27,23 +28,6 @@
 #include <unordered_map>
 
 namespace remote::detail {
-
-/// A call that this side makes, while it waits for its response. It lives in the frame of the
-/// coroutine that waits, and is registered with a session meanwhile.
-struct pending_call {
-    pending_call(const boost::asio::any_io_executor &strand, std::chrono::steady_clock::time_point deadline);
-
-    /// Marks the call as done and wakes the coroutine that waits for it.
-    void complete();
-
-    // Expires at the call's deadline; complete() cancels the wait early.
-    boost::asio::steady_timer signal;
-    std::uint32_t msgid = 0;
-    bool done = false;
-    msgpack::object_handle response;   // owns the memory that result refers to
-    msgpack::object result;
-    std::exception_ptr error;
-};
 
 class session;
 
@@ -104,16 +88,23 @@ public:
 
     bool is_open() const noexcept { return conn_->is_open(); }
 
-    /// Calls a procedure on the other side and waits for the response, or until the call times
-    /// out: after the given timeout, or else after the call_timeout of the options. Returns the
-    /// handle that owns the result. Throws error::not_connected if the connection is closed.
-    /// Must be awaited on the strand.
-    ///
-    /// Supports terminal and partial cancellation. A call that is cancelled or times out sends
+    /// Starts a call of a procedure on the other side: registers it under a message ID that no
+    /// other call of this session uses, sends the request, a header packed for that ID followed
+    /// by the params as they were serialized, and sets the call's deadline: after the given
+    /// timeout, or else after the call_timeout of the options. complete() wakes the call when
+    /// the response arrives, or when the connection ends. Throws error::not_connected if the
+    /// connection is closed.
+    void start_call(pending_call &call, std::string_view method, msgpack::sbuffer params,
+                    std::optional<std::chrono::milliseconds> timeout);
+
+    /// Gives up on a call whose response has not arrived: unregisters it, and sends
     /// remote.cancel, so that the other side cancels its handler.
-    static boost::asio::awaitable<msgpack::object_handle> call(std::shared_ptr<session> self, std::string method,
-                                                               msgpack::sbuffer params,
-                                                               std::optional<std::chrono::milliseconds> timeout);
+    void abandon_call(pending_call &call) noexcept;
+
+    /// Unregisters a call, which may or may not have been started. If its response has not
+    /// arrived, its message ID stays reserved until it does, so that the late response is not
+    /// taken for the response to another call.
+    void end_call(const pending_call &call) noexcept;
 
     /// Sends a notification, packed with pack_notification_header().
     void notify(outgoing_message notification);
@@ -136,16 +127,6 @@ public:
     void end_in_flight() noexcept;
 
 private:
-    /// Registers a call under a message ID that no other call of this session uses, and sends
-    /// the request: a header packed for that ID, followed by the params as they were
-    /// serialized.
-    void start_call(pending_call &call, std::string_view method, msgpack::sbuffer params);
-
-    /// Unregisters a call, which may or may not have been started. If its response has not
-    /// arrived, its message ID stays reserved until it does, so that the late response is not
-    /// taken for the response to another call.
-    void end_call(const pending_call &call) noexcept;
-
     void dispatch(msgpack::object_handle handle);
 
     /// Spawns the coroutine that serves the call.

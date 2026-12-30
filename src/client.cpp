@@ -95,16 +95,6 @@ void client_impl::replace_session(const std::shared_ptr<client_impl> &self, any_
                           });
 }
 
-boost::asio::awaitable<msgpack::object_handle> client_impl::transact(const std::shared_ptr<client_impl> &self,
-                                                                     std::string method, msgpack::sbuffer params,
-                                                                     std::optional<std::chrono::milliseconds> timeout) {
-    if (!self->session_) {
-        throw boost::system::system_error{error::not_connected};
-    }
-    // The awaitable holds the session while the call waits, even if a reconnect replaces it.
-    return session::call(self->session_, std::move(method), std::move(params), timeout);
-}
-
 void client_impl::notify(outgoing_message notification) {
     boost::asio::dispatch(strand_, [self = shared_from_this(),
                                     notification = std::move(notification)]() mutable {
