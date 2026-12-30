@@ -229,7 +229,7 @@ auto client::async_call(invocation<Result> call, Token &&token) {
     // name refers to, are gone: the name is copied. The arguments are moved as they were
     // serialized.
     std::string method{call.method()};
-    return detail::async_call<Result>({.target = {.client = impl_},
+    return detail::async_call<Result>({.target = impl_,
                                        .strand = impl_->strand(),
                                        .method = std::move(method),
                                        .params = std::move(call).params(),

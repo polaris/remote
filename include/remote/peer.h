@@ -73,7 +73,7 @@ auto peer::async_call(invocation<Result> call, Token &&token) const {
     const auto timeout = call.timeout();
     // Copied for the same reason as in client::async_call.
     std::string method{call.method()};
-    return detail::async_call<Result>({.target = {.peer = session_},
+    return detail::async_call<Result>({.target = session_,
                                        .strand = strand_,
                                        .method = std::move(method),
                                        .params = std::move(call).params(),

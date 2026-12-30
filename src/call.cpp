@@ -9,6 +9,13 @@
 
 namespace remote::detail {
 
+std::shared_ptr<session> session_of(const call_target &target) {
+    if (const auto *client = std::get_if<std::shared_ptr<client_impl>>(&target)) {
+        return (*client)->current_session();
+    }
+    return std::get<std::weak_ptr<session>>(target).lock();
+}
+
 pending_call::pending_call(const boost::asio::any_io_executor &strand)
         : signal{strand} {
 }
@@ -19,8 +26,9 @@ void pending_call::complete() {
 }
 
 call_state::call_state(call_request request)
-        : request_{std::move(request)}
-        , call_{request_.strand} {
+        : strand_op_state{request.strand}
+        , request_{std::move(request)}
+        , call_{strand()} {
 }
 
 call_state::~call_state() {
@@ -31,8 +39,7 @@ call_state::~call_state() {
 
 bool call_state::begin() noexcept {
     try {
-        const call_target &target = request_.target;
-        session_ = target.client ? target.client->current_session() : target.peer.lock();
+        session_ = session_of(request_.target);
         if (!session_) {
             throw boost::system::system_error{error::not_connected};
         }
@@ -74,8 +81,7 @@ void call_state::cancel() noexcept {
         } catch (...) {  // NOLINT(bugprone-empty-catch): cancelling a timer does not fail
         }
     }
-    // Last: once all cancellations are counted as done, the operation may free the state.
-    cancels_done_.fetch_add(1, std::memory_order_release);
+    cancel_done();
 }
 
 msgpack::object_handle call_state::take_result() noexcept {
