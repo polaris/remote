@@ -378,6 +378,8 @@ cd build/tsan && TSAN_OPTIONS=halt_on_error=1 ctest --output-on-failure
 
 `halt_on_error=1` stops at the first data race. Without it, ThreadSanitizer reports the race and continues, and the corrupted state can hang the test instead of failing it. For `address,undefined`, use a second build directory.
 
+Sanitizer builds define `BOOST_ASIO_DISABLE_SMALL_BLOCK_RECYCLING`. Asio otherwise keeps small blocks that are freed in a cache of the thread, for reuse, and AddressSanitizer would not see them freed.
+
 CI builds and tests with GCC and Clang on Linux, with Apple Clang on macOS and with MSVC on Windows. It also runs the tests under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer, and runs clang-tidy with findings treated as errors.
 
 ### Using remote in your project

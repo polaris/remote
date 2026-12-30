@@ -35,6 +35,9 @@ endif()
 if(REMOTE_SANITIZERS)
     target_compile_options(remote_project_options INTERFACE -fsanitize=${REMOTE_SANITIZERS} -fno-omit-frame-pointer)
     target_link_options(remote_project_options INTERFACE -fsanitize=${REMOTE_SANITIZERS})
+    # Asio keeps small blocks that are freed in a cache of the thread, for reuse. A sanitizer
+    # would not see them freed, so it could not report their use after free.
+    target_compile_definitions(remote_project_options INTERFACE BOOST_ASIO_DISABLE_SMALL_BLOCK_RECYCLING)
 endif()
 
 # Set before any target is created, so that it applies to the library, tests and examples.
