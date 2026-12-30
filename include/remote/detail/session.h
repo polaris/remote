@@ -5,6 +5,7 @@
 #include "connection.h"
 #include "handler.h"
 #include "protocol.h"
+#include "../context.h"
 #include "../options.h"
 
 #include <boost/asio/any_io_executor.hpp>
@@ -18,6 +19,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <optional>
 #include <string_view>
 #include <unordered_map>
 
@@ -38,6 +40,17 @@ struct pending_call {
     msgpack::object_handle response;   // owns the memory that result refers to
     msgpack::object result;
     std::exception_ptr error;
+};
+
+/// A call that the other side makes, while this side serves it. It lives in the frame of the
+/// coroutine that serves it, which also owns the message that `method` refers to.
+struct incoming_call {
+    incoming_call(boost::asio::any_io_executor strand, std::string_view method, std::optional<std::uint32_t> msgid);
+
+    const boost::asio::any_io_executor strand;
+    const std::string_view method;
+    const std::optional<std::uint32_t> msgid;   // none for a notification
+    remote::context context;
 };
 
 /// One connection, seen the same way from both of its ends: this side sends calls and receives

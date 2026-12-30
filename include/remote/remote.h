@@ -2,6 +2,7 @@
 #define REMOTE_REMOTE_H
 
 #include "client.h"
+#include "context.h"
 #include "error.h"
 #include "options.h"
 #include "pipe.h"

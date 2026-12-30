@@ -79,6 +79,13 @@ static_assert(remote::handler_for<short (*)(int, int), int, int, int>);         
 static_assert(!remote::handler_for<std::string (*)(int, int), int, int, int>);    // it does not convert
 static_assert(!remote::handler_for<int (*)(int), int, int, int>);                 // wrong arity
 static_assert(remote::handler_for<int (*)(const std::string &), void, const std::string &>);  // ignored
+// A handler may take the context first, and only first. It is not copied.
+static_assert(remote::handler_for<int (*)(remote::context &, int, int), int, int, int>);
+static_assert(remote::handler_for<int (*)(const remote::context &, int, int), int, int, int>);
+static_assert(remote::handler_for<boost::asio::awaitable<int> (*)(remote::context &, int), int, int>);
+static_assert(!remote::handler_for<int (*)(int, remote::context &, int), int, int, int>);
+static_assert(!remote::handler_for<int (*)(remote::context, int, int), int, int, int>);
+static_assert(!remote::handler_for<std::string (*)(remote::context &, int, int), int, int, int>);
 static_assert(registrable<decltype(add), int (*)(int, int)>);
 static_assert(!registrable<decltype(add), std::string (*)(int, int)>);
 

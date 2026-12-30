@@ -123,6 +123,20 @@ server.add_procedure(delayed_echo, [](std::string text) -> boost::asio::awaitabl
 });
 ```
 
+### Call context
+
+A handler that takes `remote::context &` as its first parameter, before the procedure's arguments, learns about the call it serves:
+
+```cpp
+inline constexpr remote::procedure<"log_line", void(std::string)> log_line;
+
+server.add_procedure(log_line, [](remote::context &ctx, const std::string &line) {
+    std::clog << ctx.method() << (ctx.is_notification() ? " (notification): " : ": ") << line << '\n';
+});
+```
+
+`method()` is the name of the procedure, `is_notification()` tells a notification from a request, and `get_executor()` returns the strand of the connection, which runs the handler. Whether a handler gets the context is decided at compile time from its signature. The context stays valid until the handler returns or, for a handler that returns an awaitable, until the awaitable completes.
+
 ## Transports
 
 A server given an endpoint listens on TCP, and `client::async_connect` connects over TCP. Any other connected byte stream works as well: pass it to `server::serve` or `client::attach`. A stream qualifies if it satisfies the `remote::async_stream` concept: it reads and writes like Asio's AsyncReadStream and AsyncWriteStream, can be moved, and can be closed.

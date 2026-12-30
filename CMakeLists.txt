@@ -50,6 +50,7 @@ endif()
 add_library(remote
         src/client.cpp
         src/connection.cpp
+        src/context.cpp
         src/error.cpp
         src/pipe.cpp
         src/protocol.cpp

@@ -12,6 +12,7 @@
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/read.hpp>
 #include <boost/asio/steady_timer.hpp>
+#include <boost/asio/strand.hpp>
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/write.hpp>
@@ -91,11 +92,21 @@ inline constexpr remote::procedure<"delay", int(int)> delay;
 inline constexpr remote::procedure<"record", void(int)> record;
 inline constexpr remote::procedure<"range", std::vector<int>(int)> range;
 inline constexpr remote::procedure<"append_entries", append_entries_response(append_entries_request)> append_entries;
+inline constexpr remote::procedure<"call_info", std::tuple<std::string, bool, bool>()> call_info;
+inline constexpr remote::procedure<"delayed_method", std::string(int)> delayed_method;
+inline constexpr remote::procedure<"record_kind", void(int)> record_kind;
 
 }   // namespace api
 
 // Throws if the test does not finish in time instead of hanging the test run.
 constexpr auto test_timeout = 10s;
+
+// Whether the caller runs on the strand that the context names.
+bool runs_on_strand_of(const remote::context &ctx) {
+    const remote::context::executor_type executor = ctx.get_executor();
+    const auto *strand = executor.target<asio::strand<asio::any_io_executor>>();
+    return strand != nullptr && strand->running_in_this_thread();
+}
 
 struct fixture {
     explicit fixture(const remote::options &server_options = {}, const remote::options &client_options = {})
@@ -127,6 +138,20 @@ struct fixture {
         });
         server.add_procedure(api::append_entries, [](const api::append_entries_request &req) {
             return api::append_entries_response{.term = req.term, .success = req.entries.size() == 2};
+        });
+        server.add_procedure(api::call_info, [](remote::context &ctx) {
+            return std::tuple{std::string{ctx.method()}, ctx.is_notification(), runs_on_strand_of(ctx)};
+        });
+        // The context outlives the awaitable, so the handler can take it by reference.
+        server.add_procedure(api::delayed_method,
+                             [](remote::context &ctx,  // NOLINT(cppcoreguidelines-avoid-reference-coroutine-parameters)
+                                int milliseconds) -> asio::awaitable<std::string> {
+                                 asio::steady_timer timer{ctx.get_executor(), std::chrono::milliseconds{milliseconds}};
+                                 co_await timer.async_wait(asio::use_awaitable);
+                                 co_return std::string{ctx.method()} + (runs_on_strand_of(ctx) ? " on strand" : "");
+                             });
+        server.add_procedure(api::record_kind, [this](const remote::context &ctx, int value) {
+            recorded.push_back(ctx.is_notification() ? value : -value);
         });
         server.start();
     }
@@ -574,6 +599,29 @@ TEST_CASE_METHOD(fixture, "notifications invoke the handler without a response",
     // processed once this call returns.
     run(client.async_call(api::ping(), asio::use_awaitable));
     CHECK(recorded == std::vector{1, 2});
+}
+
+TEST_CASE_METHOD(fixture, "handlers that take a context learn about the call", "[server][context]") {
+    connect();
+
+    const auto [method, is_notification, on_strand] = run(client.async_call(api::call_info(), asio::use_awaitable));
+    CHECK(method == "call_info");
+    CHECK_FALSE(is_notification);
+    CHECK(on_strand);   // the context's executor is the strand that runs the handler
+}
+
+TEST_CASE_METHOD(fixture, "the context stays valid while an asynchronous handler waits", "[server][context]") {
+    connect();
+
+    CHECK(run(client.async_call(api::delayed_method(10), asio::use_awaitable)) == "delayed_method on strand");
+}
+
+TEST_CASE_METHOD(fixture, "the context tells notifications from requests", "[server][context]") {
+    connect();
+
+    client.notify(api::record_kind(1));
+    run(client.async_call(api::record_kind(2), asio::use_awaitable));
+    CHECK(recorded == std::vector{1, -2});
 }
 
 TEST_CASE_METHOD(fixture, "malformed input closes only the offending connection", "[server]") {

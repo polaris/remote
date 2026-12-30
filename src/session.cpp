@@ -22,6 +22,14 @@ void pending_call::complete() {
     signal.cancel();
 }
 
+incoming_call::incoming_call(boost::asio::any_io_executor strand, std::string_view method,
+                             std::optional<std::uint32_t> msgid)
+        : strand{std::move(strand)}
+        , method{method}
+        , msgid{msgid}
+        , context{*this} {
+}
+
 session::session(boost::asio::any_io_executor strand, any_stream stream, std::shared_ptr<const handler_table> handlers,
                  const options &opts)
         : conn_{std::make_shared<connection>(std::move(stream), std::move(strand), opts)}
@@ -85,6 +93,7 @@ void session::on_response(const response &resp, msgpack::object_handle handle) {
 
 boost::asio::awaitable<void> session::serve_request(std::shared_ptr<session> self, request req,
                                                     [[maybe_unused]] msgpack::object_handle handle) {
+    incoming_call call{self->get_executor(), req.method, req.msgid};
     outgoing_message response;
     try {
         const auto it = self->handlers_->find(req.method);
@@ -92,7 +101,7 @@ boost::asio::awaitable<void> session::serve_request(std::shared_ptr<session> sel
             response.header = pack_error(req.msgid, error::unknown_procedure,
                                          "unknown procedure '" + std::string{req.method} + "'");
         } else {
-            boost::asio::awaitable<msgpack::sbuffer> invocation = it->second(req.params);
+            boost::asio::awaitable<msgpack::sbuffer> invocation = it->second(call.context, req.params);
             // The result follows the header as the handler serialized it.
             msgpack::sbuffer result = co_await std::move(invocation);
             response = {.header = pack_result_header(req.msgid), .payload = std::move(result)};
@@ -109,10 +118,11 @@ boost::asio::awaitable<void> session::serve_request(std::shared_ptr<session> sel
 
 boost::asio::awaitable<void> session::serve_notification(std::shared_ptr<session> self, notification notif,
                                                          [[maybe_unused]] msgpack::object_handle handle) {
+    incoming_call call{self->get_executor(), notif.method, std::nullopt};
     try {
         const auto it = self->handlers_->find(notif.method);
         if (it != self->handlers_->end()) {
-            co_await it->second(notif.params);
+            co_await it->second(call.context, notif.params);
         }
     } catch (...) {  // NOLINT(bugprone-empty-catch): see below
         // Notifications have no response, so there is nobody to report the error to.

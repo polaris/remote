@@ -2,6 +2,7 @@
 #define REMOTE_DETAIL_HANDLER_H
 
 #include "unique_function.h"
+#include "../context.h"
 
 #include <boost/asio/awaitable.hpp>
 
@@ -41,16 +42,22 @@ struct awaitable_value<boost::asio::awaitable<T, Executor>> {
 template<typename Result, typename Value>
 concept returns = std::is_void_v<Result> || std::is_convertible_v<Value, Result>;
 
+/// Holds if Handler can be called with the values and returns the result, or an awaitable of
+/// the result.
+template<typename Handler, typename Result, typename... Values>
+concept callable_for =
+        std::invocable<Handler &, Values...>
+        && returns<Result, typename awaitable_value<std::invoke_result_t<Handler &, Values...>>::type>;
+
 }   // namespace detail
 
 /// Holds if Handler can serve a procedure with the given result and arguments: it can be called
-/// with the arguments, and it returns the result, or an awaitable of the result. If Result is
-/// void, whatever the handler returns is ignored.
+/// with the arguments, or with a remote::context & followed by the arguments, and it returns the
+/// result, or an awaitable of the result. If Result is void, whatever the handler returns is
+/// ignored.
 template<typename Handler, typename Result, typename... Args>
-concept handler_for =
-        std::invocable<Handler &, std::decay_t<Args>...>
-        && detail::returns<Result, typename detail::awaitable_value<
-                                           std::invoke_result_t<Handler &, std::decay_t<Args>...>>::type>;
+concept handler_for = detail::callable_for<Handler, Result, std::decay_t<Args>...>
+                      || detail::callable_for<Handler, Result, context &, std::decay_t<Args>...>;
 
 namespace detail {
 
@@ -64,7 +71,8 @@ struct invalid_arguments : std::runtime_error {
 /// that runs the handler and yields its serialized result. It holds the handler itself: unlike
 /// std::function, it does not require a handler that can be copied, so the handler needs no
 /// shared_ptr around it.
-using procedure_handler = unique_function<boost::asio::awaitable<msgpack::sbuffer>(const msgpack::object &params)>;
+using procedure_handler =
+        unique_function<boost::asio::awaitable<msgpack::sbuffer>(context &ctx, const msgpack::object &params)>;
 
 /// Lets a handler_table be searched with the std::string_view that parse_message() yields,
 /// without building a std::string for every call.
@@ -93,25 +101,40 @@ Tuple convert_arguments(const msgpack::object &params) {
     }
 }
 
+/// Calls the handler with the arguments. A handler that cannot serve the call without the
+/// context gets it first. The choice is made at compile time, from the handler's signature.
+template<typename Result, typename Handler, typename... Values>
+decltype(auto) call_handler(Handler &handler, [[maybe_unused]] context &ctx, std::tuple<Values...> &&arguments) {
+    if constexpr (callable_for<Handler, Result, Values...>) {
+        return std::apply(handler, std::move(arguments));
+    } else {
+        return std::apply(
+                [&handler, &ctx](Values &&...values) -> decltype(auto) {
+                    return std::invoke(handler, ctx, std::move(values)...);
+                },
+                std::move(arguments));
+    }
+}
+
 // `handler` points into a handler_table, which does not change once connections use it and
-// outlives every call.
+// outlives every call. `ctx` belongs to the call and outlives the returned awaitable.
 template<typename Result, typename Handler, typename Tuple>
-boost::asio::awaitable<msgpack::sbuffer> invoke(Handler *handler, Tuple arguments) {
-    using handler_result = decltype(std::apply(*handler, std::move(arguments)));
+boost::asio::awaitable<msgpack::sbuffer> invoke(Handler *handler, context *ctx, Tuple arguments) {
+    using handler_result = std::remove_cvref_t<decltype(call_handler<Result>(*handler, *ctx, std::move(arguments)))>;
     msgpack::sbuffer packed;
     if constexpr (std::is_void_v<Result>) {
         if constexpr (is_awaitable<handler_result>::value) {
-            co_await std::apply(*handler, std::move(arguments));
+            co_await call_handler<Result>(*handler, *ctx, std::move(arguments));
         } else {
-            std::apply(*handler, std::move(arguments));
+            call_handler<Result>(*handler, *ctx, std::move(arguments));
         }
         msgpack::pack(packed, msgpack::type::nil_t{});
     } else {
         if constexpr (is_awaitable<handler_result>::value) {
-            const Result result = co_await std::apply(*handler, std::move(arguments));
+            const Result result = co_await call_handler<Result>(*handler, *ctx, std::move(arguments));
             msgpack::pack(packed, result);
         } else {
-            const Result result = std::apply(*handler, std::move(arguments));
+            const Result result = call_handler<Result>(*handler, *ctx, std::move(arguments));
             msgpack::pack(packed, result);
         }
     }
@@ -122,10 +145,10 @@ boost::asio::awaitable<msgpack::sbuffer> invoke(Handler *handler, Tuple argument
 template<typename Result, typename... Args, typename Handler>
 procedure_handler make_handler(Handler handler) {
     using arguments = std::tuple<std::decay_t<Args>...>;
-    return [handler = std::move(handler)](const msgpack::object &params) mutable {
+    return [handler = std::move(handler)](context &ctx, const msgpack::object &params) mutable {
         // Arguments are converted eagerly so that conversion errors are reported as
         // invalid_arguments before the handler runs.
-        return invoke<Result>(&handler, convert_arguments<arguments>(params));
+        return invoke<Result>(&handler, &ctx, convert_arguments<arguments>(params));
     };
 }
 
