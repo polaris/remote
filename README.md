@@ -20,7 +20,7 @@ int sum = co_await client.async_call(add(1, 2));
 
 ## Features
 
-- **Type-safe procedures.** Arguments and results are checked at compile time. Any type msgpack can serialize is supported, including standard containers, `std::optional`, `std::tuple`, and custom structs via `MSGPACK_DEFINE`.
+- **Type-safe procedures.** Arguments and results are checked at compile time. Any type msgpack can serialize is supported, including standard containers, `std::optional`, `std::tuple`, and custom structs via `MSGPACK_DEFINE`. Procedure names must be compile-time constants, such as string literals.
 - **Asio-native API.** Every asynchronous operation takes a completion token, so you can use `co_await`, futures, or callbacks. The API supports per-operation cancellation, including timeouts with `||`.
 - **Asynchronous handlers.** A server handler can return `boost::asio::awaitable<T>` and wait on I/O itself. Requests on one connection run concurrently, and their responses go out as each handler finishes.
 - **Pipelining.** Many calls can be in flight on one connection at the same time.

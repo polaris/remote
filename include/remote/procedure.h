@@ -54,12 +54,17 @@ class procedure;
 ///
 /// Both sides are type-checked against the same declaration at compile time. Argument and
 /// result types must be serializable with msgpack.
+///
+/// The name must be known at compile time, typically a string literal. The procedure and every
+/// invocation made from it refer to the name without copying it, so a name with static storage
+/// duration cannot dangle; a name built at run time, such as a temporary std::string, does not
+/// compile.
 template<typename Result, typename... Args>
 class procedure<Result(Args...)> {
 public:
     using result_type = Result;
 
-    constexpr explicit procedure(std::string_view name) noexcept
+    consteval explicit procedure(std::string_view name) noexcept
             : name_{name} {
     }
 
