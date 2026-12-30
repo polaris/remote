@@ -8,6 +8,7 @@ project(remote
 
 option(REMOTE_BUILD_TESTS "Build the tests" ${PROJECT_IS_TOP_LEVEL})
 option(REMOTE_BUILD_EXAMPLES "Build the examples" ${PROJECT_IS_TOP_LEVEL})
+option(REMOTE_BUILD_BENCHMARKS "Build the benchmarks" OFF)
 set(REMOTE_SANITIZERS "" CACHE STRING "Sanitizers to build with, for example address,undefined or thread")
 option(REMOTE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(REMOTE_CLANG_TIDY "Run clang-tidy on this project's sources while building" OFF)
@@ -70,6 +71,10 @@ endif()
 
 if(REMOTE_BUILD_EXAMPLES)
     add_subdirectory(examples)
+endif()
+
+if(REMOTE_BUILD_BENCHMARKS)
+    add_subdirectory(bench)
 endif()
 
 install(TARGETS remote EXPORT remoteTargets)
