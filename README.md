@@ -30,6 +30,7 @@ int sum = co_await client.async_call(add(1, 2));
 - **Interoperable.** The wire format is plain msgpack-rpc, so implementations in other languages can talk to it.
 - **Robust against bad input.** A malformed or oversized message closes only the offending connection.
 - **Backpressure.** A connection handles a bounded number of calls from the other side at a time, and stops reading at the limit.
+- **Graceful stop.** `server::async_stop` lets the calls in flight finish, and refuses new ones until the connections are closed.
 
 ## Example
 
@@ -185,6 +186,23 @@ for (const remote::peer &subscriber : subscribers) {
 
 A peer has `async_call` and `notify`, like the client. It does not keep its connection alive: once the connection is closed, calls through the peer fail with `remote::error::not_connected`. A handler that calls the other side must await the result with `co_await` instead of blocking on it, because the response arrives on the strand that runs the handler.
 
+### Stopping a server
+
+`server.stop()` closes all connections right away: the calls in flight on them fail on the client with a transport error, and the server cancels their handlers. `server.async_stop()` stops gracefully. The server stops accepting connections, and each open connection
+
+1. refuses the calls that arrive from now on with `remote::error::shutting_down`, which belongs to `retryable` and `not_executed`,
+2. lets the calls it is handling finish, and writes their responses,
+3. writes what else it has queued, such as the refusals, and closes.
+
+`async_stop` completes once all connections are closed. A client that does not read its responses would keep its connection open, and the stop waiting. Cancel the stop to close the remaining connections right away, as `stop()` does; it then completes with `operation_aborted`. For example, to give the calls in flight ten seconds:
+
+```cpp
+using namespace boost::asio::experimental::awaitable_operators;
+
+boost::asio::steady_timer deadline{co_await boost::asio::this_coro::executor, std::chrono::seconds{10}};
+co_await (server.async_stop(boost::asio::use_awaitable) || deadline.async_wait(boost::asio::use_awaitable));
+```
+
 ## Transports
 
 A server given an endpoint listens on TCP, and `client::async_connect` connects over TCP. Any other connected byte stream works as well: pass it to `server::serve` or `client::attach`. A stream qualifies if it satisfies the `remote::async_stream` concept: it reads and writes like Asio's AsyncReadStream and AsyncWriteStream, can be moved, and can be closed.
@@ -230,6 +248,7 @@ Failures are thrown as `boost::system::system_error`. The error code tells you w
 | `remote::error::timed_out` | No response within `remote::options::call_timeout`. The server may still have run the call. |
 | `remote::error::msgid_in_use` | No longer reported: calls skip message IDs that are still in use. |
 | `remote::error::overloaded` | The other side was handling `max_in_flight` calls and refused this one without running it. See [Backpressure](#backpressure). |
+| `remote::error::shutting_down` | The server is stopping gracefully and refused this call without running it. See [Stopping a server](#stopping-a-server). |
 | `boost::asio::error::*` | Transport errors, and `operation_aborted` for cancelled calls. |
 
 ## Message limits
@@ -365,6 +384,7 @@ target_link_libraries(app PRIVATE remote::remote)
 - **One session per connection.** Client and server share the code that serves a connection. A session sends calls and matches the responses to them by message ID, and it runs the handlers for the calls it receives. It allocates message IDs on its strand, and skips those still in use. An ID stays in use until its response arrives, even after its call has been cancelled or has timed out, so a late response never reaches another call. A `peer` refers to its session through a `weak_ptr`, so a handler that keeps one does not keep the connection alive, and no cycle of `shared_ptr`s can form.
 - **Write queue.** While a write is in flight, outgoing messages wait in a queue. When the write completes, everything queued goes out together in one gathering write. Messages are not copied into one buffer for that: each message's header is packed for it, and the arguments or the result follow as they were serialized.
 - **Backpressure in the read loop.** A call from the other side holds its place among the calls in flight until the message that answers it leaves the write queue: the place is a small token that frees itself when destroyed, and the queued response carries it. The memory of the request is freed sooner, once the handler is done. At the limit, the read loop waits on a timer that never expires, and freeing a place cancels that wait. Because only the read loop delivers responses, it reads on while this side waits for some, and refuses the calls that find no place.
+- **Graceful stop with the same parts.** A session that drains refuses every call, as if none found a place. A coroutine waits on another timer used as a signal until the last call in flight frees its place; since a place is freed only once the response has been written, every response is out by then. The connection then stops taking messages, writes what it has queued, and closes. `server::async_stop` is a coroutine spawned with the caller's completion token, so it supports every token, and cancellation through the token's cancellation slot.
 - **Coroutines throughout.** The accept loop, connection read loops and each request are coroutines. A pending call waits on a timer that the response reader cancels, which also gives per-operation cancellation for free.
 - **Eager serialization.** `add(1, 2)` serializes the arguments immediately, so the arguments never need to outlive an asynchronous call.
 - **Large values stay in the read buffer.** Strings, binaries and extension values of 64 KiB or more refer to the buffer they were read into; smaller ones are copied. A small value therefore never keeps a whole read buffer alive while its request is being handled.

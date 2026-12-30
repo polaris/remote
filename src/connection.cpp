@@ -100,7 +100,7 @@ boost::asio::awaitable<msgpack::object_handle> connection::receive() {
 }
 
 void connection::send(outgoing_message message) {
-    if (!open_) {
+    if (!open_ || closing_) {
         return;
     }
     queue_.push_back(std::move(message));
@@ -140,6 +140,16 @@ void connection::written(const boost::system::error_code &ec) {
     }
     if (!queue_.empty()) {
         write_queued();
+    } else if (closing_) {
+        close();
+    }
+}
+
+void connection::close_when_written() {
+    closing_ = true;
+    // Without a write in flight, nothing is queued either: send() starts a write right away.
+    if (writing_.empty()) {
+        close();
     }
 }
 

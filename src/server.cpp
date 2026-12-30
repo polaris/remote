@@ -3,13 +3,16 @@
 #include <remote/detail/session.h>
 
 #include <boost/asio/as_tuple.hpp>
+#include <boost/asio/cancellation_state.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/deferred.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/dispatch.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/strand.hpp>
+#include <boost/asio/this_coro.hpp>
 #include <boost/system/error_code.hpp>
+#include <boost/system/system_error.hpp>
 
 #include <atomic>
 #include <chrono>
@@ -30,11 +33,13 @@ class server_impl : public std::enable_shared_from_this<server_impl> {
 public:
     server_impl(boost::asio::any_io_executor executor, const options &opts)
             : executor_{std::move(executor)}
-            , options_{opts} {
+            , strand_{boost::asio::make_strand(executor_)}
+            , options_{opts}
+            , sessions_ended_{strand_, boost::asio::steady_timer::time_point::max()} {
     }
 
     void listen(const boost::asio::ip::tcp::endpoint &endpoint) {
-        auto &acceptor = acceptor_.emplace(boost::asio::make_strand(executor_));
+        auto &acceptor = acceptor_.emplace(strand_);
         acceptor.open(endpoint.protocol());
         acceptor.set_option(boost::asio::ip::tcp::acceptor::reuse_address{true});
         acceptor.bind(endpoint);
@@ -73,12 +78,7 @@ public:
     }
 
     void stop() {
-        if (acceptor_) {
-            boost::asio::dispatch(acceptor_->get_executor(), [self = shared_from_this()] {
-                boost::system::error_code ignored;
-                self->acceptor_->close(ignored);
-            });
-        }
+        close_acceptor();
         const std::scoped_lock lock{mutex_};
         stopped_ = true;
         for (const auto &[key, weak_session] : sessions_) {
@@ -88,7 +88,38 @@ public:
         }
     }
 
+    // Spawned on strand_ by async_stop().
+    static boost::asio::awaitable<void> stop_gracefully(std::shared_ptr<server_impl> self) {
+        // Cancellation is checked below: when it comes, the connections must still be closed.
+        co_await boost::asio::this_coro::throw_if_cancelled(false);
+        const boost::asio::cancellation_state cancellation = co_await boost::asio::this_coro::cancellation_state;
+        self->close_acceptor();
+        {
+            const std::scoped_lock lock{self->mutex_};
+            self->stopped_ = true;
+            for (const auto &[key, weak_session] : self->sessions_) {
+                if (auto s = weak_session.lock()) {
+                    boost::asio::dispatch(s->get_executor(), [s] { s->drain(); });
+                }
+            }
+        }
+        for (;;) {
+            if (cancellation.cancelled() != boost::asio::cancellation_type::none) {
+                self->stop();
+                throw boost::system::system_error{boost::asio::error::operation_aborted};
+            }
+            if (self->all_sessions_ended()) {
+                co_return;
+            }
+            // Cancelled when the last session ends, see add_session(), or when this operation is
+            // cancelled.
+            co_await self->sessions_ended_.async_wait(boost::asio::as_tuple(boost::asio::deferred));
+        }
+    }
+
     const boost::asio::any_io_executor &executor() const noexcept { return executor_; }
+
+    const boost::asio::any_io_executor &strand() const noexcept { return strand_; }
 
     boost::asio::ip::tcp::endpoint local_endpoint() const {
         if (!local_endpoint_) {
@@ -98,6 +129,20 @@ public:
     }
 
 private:
+    void close_acceptor() {
+        if (acceptor_) {
+            boost::asio::dispatch(strand_, [self = shared_from_this()] {
+                boost::system::error_code ignored;
+                self->acceptor_->close(ignored);
+            });
+        }
+    }
+
+    bool all_sessions_ended() {
+        const std::scoped_lock lock{mutex_};
+        return sessions_.empty();
+    }
+
     static boost::asio::awaitable<void> accept(std::shared_ptr<server_impl> self) {
         if (!self->acceptor_) {
             co_return;
@@ -146,13 +191,24 @@ private:
         boost::asio::co_spawn(s->get_executor(), session::run(s),
                               [self = shared_from_this(), s](const std::exception_ptr & /*ex*/,
                                                             const boost::system::error_code & /*reason*/) {
-                                  const std::scoped_lock lock{self->mutex_};
-                                  self->sessions_.erase(s.get());
+                                  bool last = false;
+                                  {
+                                      const std::scoped_lock lock{self->mutex_};
+                                      self->sessions_.erase(s.get());
+                                      last = self->stopped_ && self->sessions_.empty();
+                                  }
+                                  if (last) {
+                                      // Wakes the coroutines of async_stop() that wait for it.
+                                      boost::asio::dispatch(self->strand_,
+                                                            [self] { self->sessions_ended_.cancel(); });
+                                  }
                               });
         return true;
     }
 
     const boost::asio::any_io_executor executor_;
+    // The acceptor and the coroutines of async_stop() run on it.
+    const boost::asio::any_io_executor strand_;
     const options options_;
     std::optional<boost::asio::ip::tcp::acceptor> acceptor_;
     std::optional<boost::asio::ip::tcp::endpoint> local_endpoint_;
@@ -165,6 +221,9 @@ private:
     std::mutex mutex_;
     bool stopped_ = false;
     std::unordered_map<const session *, std::weak_ptr<session>> sessions_;
+
+    // Strand only. The coroutines of async_stop() wait on it until the last session has ended.
+    boost::asio::steady_timer sessions_ended_;
 };
 
 }   // namespace detail
@@ -193,6 +252,14 @@ void server::start() {
 
 void server::stop() {
     impl_->stop();
+}
+
+boost::asio::awaitable<void> server::stop_gracefully() const {
+    return detail::server_impl::stop_gracefully(impl_);
+}
+
+const server::executor_type &server::stop_executor() const noexcept {
+    return impl_->strand();
 }
 
 boost::asio::ip::tcp::endpoint server::local_endpoint() const {

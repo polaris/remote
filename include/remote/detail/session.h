@@ -121,6 +121,11 @@ public:
     /// Closes the connection. run() then fails the calls that still wait.
     void close();
 
+    /// Stops taking calls from the other side: they are refused with error::shutting_down from
+    /// now on. Once the calls in flight are done and their responses written, the connection
+    /// writes what it has queued, and closes.
+    void drain();
+
     /// For tests: the message ID that the next call tries first.
     void set_next_msgid(std::uint32_t msgid) noexcept { next_msgid_ = msgid; }
 
@@ -146,8 +151,12 @@ private:
     /// Spawns the coroutine that serves the call.
     void start(std::shared_ptr<incoming_call> call);
 
-    /// Answers a request that finds no place among the calls in flight with error::overloaded.
+    /// Answers a request that finds no place among the calls in flight: with
+    /// error::shutting_down while the session drains, otherwise with error::overloaded.
     void refuse(std::uint32_t msgid);
+
+    /// Waits until no call is in flight anymore, then lets the connection close.
+    static boost::asio::awaitable<void> watch_drain(std::shared_ptr<session> self);
 
     /// Backpressure: the reader stops while max_in_flight calls from the other side are in
     /// flight, unless this side waits for responses of its own, which only the reader can
@@ -197,6 +206,11 @@ private:
     // The reader waits on it while it pauses; wake_reader() cancels the wait.
     boost::asio::steady_timer read_gate_;
     bool reader_paused_ = false;
+
+    // While the session drains, watch_drain() waits on it; end_in_flight() cancels the wait
+    // when the last call is done.
+    bool draining_ = false;
+    boost::asio::steady_timer drained_;
 };
 
 }   // namespace remote::detail

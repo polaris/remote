@@ -39,6 +39,8 @@ public:
                 return "message id in use";
             case error::overloaded:
                 return "overloaded";
+            case error::shutting_down:
+                return "shutting down";
         }
         return "unknown error";
     }
@@ -90,7 +92,7 @@ public:
         switch (static_cast<condition>(value)) {
             case condition::retryable:
                 return is_one_of(code, {error::not_connected, error::timed_out, error::msgid_in_use,
-                                        error::overloaded, asio_error::eof, asio_error::connection_reset,
+                                        error::overloaded, error::shutting_down, asio_error::eof, asio_error::connection_reset,
                                         asio_error::connection_aborted, asio_error::connection_refused,
                                         asio_error::broken_pipe, asio_error::not_connected,
                                         asio_error::shut_down, asio_error::timed_out,
@@ -98,7 +100,7 @@ public:
                                         asio_error::network_reset, asio_error::network_unreachable});
             case condition::not_executed:
                 return is_one_of(code, {error::not_connected, error::msgid_in_use, error::unknown_procedure,
-                                        error::invalid_arguments, error::overloaded});
+                                        error::invalid_arguments, error::overloaded, error::shutting_down});
         }
         return false;
     }

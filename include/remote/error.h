@@ -13,8 +13,9 @@ namespace remote {
 
 /// Errors reported by remote.
 ///
-/// The numeric values of `unknown_procedure`, `invalid_arguments`, `procedure_failed` and
-/// `overloaded` are part of the wire format: they are sent in the error object of a response.
+/// The numeric values of `unknown_procedure`, `invalid_arguments`, `procedure_failed`,
+/// `overloaded` and `shutting_down` are part of the wire format: they are sent in the error
+/// object of a response.
 enum class error {
     not_connected = 1,      ///< The client has no open connection.
     protocol_error = 2,     ///< The peer sent a message that is not valid msgpack-rpc.
@@ -26,6 +27,7 @@ enum class error {
     timed_out = 8,          ///< The operation did not complete within the configured timeout.
     msgid_in_use = 9,       ///< No longer reported: calls skip message ids that are still in use.
     overloaded = 10,        ///< The other side was handling too many calls, and refused this one.
+    shutting_down = 11,     ///< The other side is stopping, and refused this call.
 };
 
 /// Groups of errors that call for the same reaction, wherever the error came from: from remote,

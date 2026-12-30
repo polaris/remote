@@ -308,6 +308,14 @@ asio::awaitable<boost::system::error_code> error_code_of(asio::awaitable<T> call
     co_return boost::system::error_code{};
 }
 
+// Runs the io_context until done() is true, or until nothing happens for the test timeout.
+template<typename Done>
+void run_until(asio::io_context &io, Done done) {
+    io.restart();
+    while (!done() && io.run_one_for(test_timeout) != 0) {
+    }
+}
+
 boost::system::error_code send_raw(fixture &f, const std::vector<std::uint8_t> &bytes) {
     return f.run([&]() -> asio::awaitable<boost::system::error_code> {
         asio::ip::tcp::socket socket{co_await asio::this_coro::executor};
@@ -920,6 +928,69 @@ TEST_CASE("a peer that does not read its responses stops the connection from rea
     CHECK(responses == request_count);
     CHECK(invoked == request_count);
     CHECK(written);
+}
+
+TEST_CASE_METHOD(fixture, "stopping a server gracefully lets the calls in flight finish", "[server][stop]") {
+    connect();
+    std::optional<int> result;
+    client.async_call(api::delay(50), [&](const std::exception_ptr &ex, int value) {
+        CHECK(!ex);
+        result = value;
+    });
+    // Messages are handled in order: once ping returns, the handler of delay waits.
+    run(client.async_call(api::ping(), asio::use_awaitable));
+
+    run(server.async_stop(asio::use_awaitable));
+    // The response was written before the connection closed.
+    run_until(io, [&] { return result.has_value(); });
+    CHECK(result == 50);
+    CHECK_THROWS_AS(connect(), boost::system::system_error);
+}
+
+TEST_CASE_METHOD(fixture, "calls that arrive while a server stops are refused", "[server][stop]") {
+    connect();
+    std::optional<int> result;
+    client.async_call(api::delay(100), [&](const std::exception_ptr &ex, int value) {
+        CHECK(!ex);
+        result = value;
+    });
+    run(client.async_call(api::ping(), asio::use_awaitable));
+
+    std::optional<std::exception_ptr> stopped;
+    server.async_stop([&](const std::exception_ptr &ex) { stopped = ex; });
+    const auto refused = run(error_code_of(client.async_call(api::ping(), asio::use_awaitable)));
+    CHECK(refused == remote::error::shutting_down);
+    CHECK(refused == remote::condition::retryable);
+    CHECK(refused == remote::condition::not_executed);
+
+    // The call that was in flight still finishes, and then the stop completes.
+    run_until(io, [&] { return result.has_value() && stopped.has_value(); });
+    CHECK(result == 100);
+    CHECK(stopped == std::exception_ptr{});
+}
+
+TEST_CASE_METHOD(fixture, "cancelling a graceful stop closes the connections right away", "[server][stop]") {
+    connect();
+    std::optional<boost::system::error_code> outcome;
+    client.async_call(api::wait_forever(), [&](const std::exception_ptr &ex) { outcome = code_of(ex); });
+    run(client.async_call(api::ping(), asio::use_awaitable));
+
+    // wait_forever does not finish, so the stop would wait for it forever.
+    asio::steady_timer patience{io, 50ms};
+    const auto first = run(server.async_stop(asio::use_awaitable) || patience.async_wait(asio::use_awaitable));
+    CHECK(first.index() == 1);
+
+    run_until(io, [&] { return outcome.has_value(); });
+    CHECK(outcome == remote::condition::retryable);
+    // The handler of wait_forever is cancelled with its connection.
+    run_until(io, [&] { return cancelled_wait.has_value(); });
+    CHECK(cancelled_wait == true);
+}
+
+TEST_CASE_METHOD(fixture, "servers without connections stop gracefully right away", "[server][stop]") {
+    run(server.async_stop(asio::use_awaitable));
+
+    CHECK_THROWS_AS(connect(), boost::system::system_error);
 }
 
 TEST_CASE_METHOD(fixture, "clients reject procedures added after connecting", "[client]") {

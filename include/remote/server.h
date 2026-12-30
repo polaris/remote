@@ -8,7 +8,9 @@
 #include "detail/handler.h"
 
 #include <boost/asio/any_io_executor.hpp>
+#include <boost/asio/async_result.hpp>
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/co_spawn.hpp>
 #include <boost/asio/ip/tcp.hpp>
 
 #include <msgpack.hpp>
@@ -74,8 +76,22 @@ public:
     template<async_stream Stream>
     void serve(Stream stream);
 
-    /// Stops accepting connections and closes all open connections. Thread-safe.
+    /// Stops accepting connections and closes all open connections right away: the calls in
+    /// flight on them fail on the other side. Thread-safe. See async_stop() for a graceful stop.
     void stop();
+
+    /// Stops gracefully. The server stops accepting connections, and each open connection
+    /// refuses the calls that arrive from now on with error::shutting_down, lets the calls it
+    /// is handling finish, writes what it has queued, and closes. Completes once all
+    /// connections are closed. Thread-safe.
+    ///
+    /// A peer that does not read its responses keeps its connection open, and so keeps this
+    /// operation waiting. Cancel it to close the remaining connections right away, as stop()
+    /// does; it then completes with boost::asio::error::operation_aborted.
+    ///
+    /// The completion signature is void(std::exception_ptr).
+    template<typename Token = boost::asio::default_completion_token_t<executor_type>>
+    auto async_stop(Token &&token = {});
 
     /// The endpoint the server listens on. Throws std::logic_error if it does not listen.
     boost::asio::ip::tcp::endpoint local_endpoint() const;
@@ -84,6 +100,10 @@ public:
 
 private:
     void add_handler(std::string_view name, detail::procedure_handler &&handler);
+
+    // The coroutine behind async_stop(), and the strand it runs on.
+    boost::asio::awaitable<void> stop_gracefully() const;
+    const executor_type &stop_executor() const noexcept;
 
     void serve_stream(detail::any_stream stream);
 
@@ -99,6 +119,11 @@ void server::add_procedure(const procedure<Name, Result(Args...)> &proc, Handler
 template<async_stream Stream>
 void server::serve(Stream stream) {
     serve_stream(detail::any_stream{std::move(stream)});
+}
+
+template<typename Token>
+auto server::async_stop(Token &&token) {
+    return boost::asio::co_spawn(stop_executor(), stop_gracefully(), std::forward<Token>(token));
 }
 
 }   // namespace remote

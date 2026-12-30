@@ -165,6 +165,7 @@ std::exception_ptr make_exception(const msgpack::object &error_obj) {
             case static_cast<int>(error::invalid_arguments):
             case static_cast<int>(error::procedure_failed):
             case static_cast<int>(error::overloaded):
+            case static_cast<int>(error::shutting_down):
                 return std::make_exception_ptr(
                         boost::system::system_error{static_cast<error>(code), text});
             default:

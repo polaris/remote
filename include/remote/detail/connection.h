@@ -32,10 +32,17 @@ public:
     /// runs on the strand.
     boost::asio::awaitable<msgpack::object_handle> receive();
 
-    /// Queues a message for sending. Messages sent on a closed connection are dropped.
+    /// Queues a message for sending. Messages sent on a closed or closing connection are
+    /// dropped.
     void send(outgoing_message message);
 
+    /// Closes the connection right away. A write in flight fails, and queued messages are
+    /// dropped.
     void close();
+
+    /// Closes the connection once the messages queued so far have been written. Messages sent
+    /// from now on are dropped, so that the queue runs empty.
+    void close_when_written();
 
     bool is_open() const noexcept { return open_; }
 
@@ -49,6 +56,7 @@ private:
     any_stream stream_;
     const boost::asio::any_io_executor strand_;
     bool open_ = true;
+    bool closing_ = false;   // close_when_written() was called
 
     const std::size_t max_message_size_;
     std::size_t message_size_ = 0;

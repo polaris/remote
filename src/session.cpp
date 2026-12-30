@@ -37,6 +37,16 @@ std::chrono::steady_clock::time_point deadline_after(std::chrono::milliseconds t
     return now + timeout;
 }
 
+// Wakes the coroutines that wait on a timer used as a signal. It is called while calls are
+// destroyed, so it must not throw: cancelling a timer does not fail, but would report a failure
+// as an exception.
+void wake(boost::asio::steady_timer &signal) noexcept {
+    try {
+        signal.cancel();
+    } catch (...) {  // NOLINT(bugprone-empty-catch): see above
+    }
+}
+
 }   // namespace
 
 pending_call::pending_call(const boost::asio::any_io_executor &strand, std::chrono::steady_clock::time_point deadline)
@@ -81,7 +91,8 @@ session::session(boost::asio::any_io_executor strand, any_stream stream, std::sh
         , handlers_{std::move(handlers)}
         , call_timeout_{opts.call_timeout}
         , max_in_flight_{std::max(opts.max_in_flight, std::size_t{1})}
-        , read_gate_{get_executor(), std::chrono::steady_clock::time_point::max()} {
+        , read_gate_{get_executor(), std::chrono::steady_clock::time_point::max()}
+        , drained_{get_executor(), std::chrono::steady_clock::time_point::max()} {
 }
 
 boost::asio::awaitable<boost::system::error_code> session::run(std::shared_ptr<session> self) {
@@ -119,8 +130,8 @@ void session::dispatch(msgpack::object_handle handle) {
     } else if (const auto *req = std::get_if<request>(&msg)) {
         // At the limit, the reader goes on only to receive the responses to this side's calls.
         // Calls that come along find no place, and holding them back would need the reader to
-        // stop: they are refused.
-        if (in_flight_ >= max_in_flight_) {
+        // stop: they are refused. While the session drains, no call finds a place.
+        if (draining_ || in_flight_ >= max_in_flight_) {
             refuse(req->msgid);
             return;
         }
@@ -135,7 +146,7 @@ void session::dispatch(msgpack::object_handle handle) {
             on_cancel(notif.params);
             return;
         }
-        if (in_flight_ >= max_in_flight_) {
+        if (draining_ || in_flight_ >= max_in_flight_) {
             return;   // a notification has no response to refuse it with, so it is dropped
         }
         start(std::make_shared<incoming_call>(*this, std::move(handle), notif.method, notif.params, std::nullopt));
@@ -164,12 +175,34 @@ void session::start(std::shared_ptr<incoming_call> call) {
 }
 
 void session::refuse(std::uint32_t msgid) {
-    conn_->send({.header = pack_error(msgid, error::overloaded, "too many calls"), .payload = {}});
+    msgpack::sbuffer header = draining_ ? pack_error(msgid, error::shutting_down, "shutting down")
+                                        : pack_error(msgid, error::overloaded, "too many calls");
+    conn_->send({.header = std::move(header), .payload = {}});
 }
 
 void session::end_in_flight() noexcept {
     --in_flight_;
     wake_reader();
+    if (draining_ && in_flight_ == 0) {
+        wake(drained_);
+    }
+}
+
+void session::drain() {
+    if (std::exchange(draining_, true)) {
+        return;
+    }
+    boost::asio::co_spawn(get_executor(), watch_drain(shared_from_this()), boost::asio::detached);
+}
+
+boost::asio::awaitable<void> session::watch_drain(std::shared_ptr<session> self) {
+    // A call keeps its place until its response has been written, so once none is in flight,
+    // every response is out. Only refusals may still be queued: they go out before the
+    // connection closes.
+    while (self->in_flight_ > 0 && self->is_open()) {
+        co_await self->drained_.async_wait(boost::asio::as_tuple(boost::asio::deferred));
+    }
+    self->conn_->close_when_written();
 }
 
 bool session::must_pause_reading() const noexcept {
@@ -178,11 +211,7 @@ bool session::must_pause_reading() const noexcept {
 
 void session::wake_reader() noexcept {
     if (reader_paused_) {
-        try {
-            read_gate_.cancel();
-        } catch (...) {  // NOLINT(bugprone-empty-catch): called while calls are destroyed
-            // Cancelling a timer does not fail; the function only reports errors as exceptions.
-        }
+        wake(read_gate_);
     }
 }
 
@@ -338,6 +367,7 @@ void session::notify(outgoing_message notification) {
 void session::close() {
     conn_->close();
     wake_reader();
+    wake(drained_);
 }
 
 void session::fail_pending_calls(const boost::system::error_code &reason) {

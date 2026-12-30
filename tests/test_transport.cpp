@@ -1,4 +1,6 @@
 #include <remote/remote.h>
+#include <remote/detail/connection.h>
+#include <remote/detail/protocol.h>
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -7,6 +9,7 @@
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
@@ -21,11 +24,15 @@
 #include <cstddef>
 #include <exception>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
+
+#include <msgpack.hpp>
 
 namespace asio = boost::asio;
 using namespace asio::experimental::awaitable_operators;
@@ -126,6 +133,56 @@ TEST_CASE("closing one end of a pipe ends the stream at the other", "[transport]
     }(std::move(a), std::move(b)));
     CHECK(results.first == asio::error::eof);
     CHECK(results.second == asio::error::broken_pipe);
+}
+
+TEST_CASE("connections write what they have queued before they close when asked to", "[transport]") {
+    asio::io_context io;
+    // The pipe holds less than one message, so the messages are still queued when the
+    // connection is asked to close.
+    constexpr std::size_t pipe_capacity = 64;
+    auto [ours, theirs] = remote::make_pipe(io.get_executor(), pipe_capacity);
+    const auto conn = std::make_shared<remote::detail::connection>(remote::detail::any_stream{std::move(ours)},
+                                                                   io.get_executor(), remote::options{});
+    const auto message = [] {
+        msgpack::sbuffer params;
+        msgpack::pack(params, std::tuple{std::string(100, 'x')});
+        return remote::detail::outgoing_message{.header = remote::detail::pack_notification_header("note"),
+                                                .payload = std::move(params)};
+    };
+    constexpr int message_count = 5;
+    for (int i = 0; i < message_count; ++i) {
+        conn->send(message());
+    }
+    conn->close_when_written();
+    conn->send(message());   // dropped
+
+    int received = 0;
+    boost::system::error_code end;
+    asio::co_spawn(
+            io,
+            [&]() -> asio::awaitable<void> {
+                msgpack::unpacker unpacker;
+                msgpack::object_handle handle;
+                for (;;) {
+                    unpacker.reserve_buffer(pipe_capacity);
+                    const auto [ec, n] = co_await theirs.async_read_some(
+                            asio::buffer(unpacker.buffer(), unpacker.buffer_capacity()),
+                            asio::as_tuple(asio::use_awaitable));
+                    if (ec) {
+                        end = ec;
+                        co_return;
+                    }
+                    unpacker.buffer_consumed(n);
+                    while (unpacker.next(handle)) {
+                        ++received;
+                    }
+                }
+            },
+            asio::detached);
+    io.run_for(10s);
+    CHECK(received == message_count);
+    CHECK(end == asio::error::eof);
+    CHECK_FALSE(conn->is_open());
 }
 
 TEST_CASE("waiting pipe operations can be cancelled", "[transport]") {
