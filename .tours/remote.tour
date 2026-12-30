@@ -1,0 +1,254 @@
+{
+  "$schema": "https://aka.ms/codetour-schema",
+  "title": "remote: Geführte Tour durch den Code",
+  "description": "Ein Aufruf add(1, 2) von der Deklaration bis zum Ergebnis, in 27 Stationen. Begleitet docs/tour/tour.typ und das Systemhandbuch.",
+  "isPrimary": true,
+  "steps": [
+    {
+      "title": "Willkommen",
+      "description": "# remote: Geführte Tour durch den Code\n\nDiese Tour folgt einem Aufruf `add(1, 2)` von der Deklaration bis zum Ergebnis, in **27 Stationen** und fünf Etappen:\n\n1. **Die Oberfläche** (Station 1–5): Deklaration, Registrierung, Aufruf\n2. **Hinaus auf die Leitung** (6–11): Nachrichten, `transact`, Schreib-Queue\n3. **Auf dem Server** (12–19): Lesen, Prüfen, Typlöschung, Handler\n4. **Der Rückweg** (20–22): Antwort packen, zuordnen, umwandeln\n5. **Die Ränder** (23–27): Wiederverbinden, Schließen, Stoppen, Fehlercodes, Tests\n\nJede Station sagt, **worauf du achten** sollst, und endet mit einer **Frage**. Die Antwort steht jeweils am Anfang der nächsten Station.\n\nDieselbe Tour gibt es als PDF mit Code-Auszügen und Routenbild (`docs/tour/tour.typ`). Ausführlich, mit Begründungen und Diagrammen, steht alles im Systemhandbuch (`docs/handbuch/handbuch.typ`). Beide baust du so:\n\n>> typst compile --root . docs/tour/tour.typ && typst compile --root . docs/handbuch/handbuch.typ\n\nFür die Vorschläge zum Ausprobieren brauchst du einen Debug-Build mit Tests (`build/Debug`, siehe README)."
+    },
+    {
+      "file": "examples/kv_store/kv_api.h",
+      "line": 11,
+      "pattern": "namespace kv \\{",
+      "title": "1 · Der Vertrag",
+      "description": "**Etappe I: Die Oberfläche.** Was ein Nutzer von `remote` sieht: eine Deklaration, eine Registrierung, ein Aufruf.\n\nDas Beispiel `kv_store` ist ein Schlüssel-Wert-Speicher, und diese Datei ist seine ganze Schnittstelle. Server und Client binden sie beide ein.\n\n**Worauf achten**\n- Eine Prozedur ist **Name plus Signatur**. Der Name geht über die Leitung, die Signatur prüft der Compiler auf beiden Seiten.\n- Es gibt keine IDL und keinen Codegenerator. Die Header-Datei ist die IDL.\n- `inline constexpr` ergibt ein Objekt, das in allen Übersetzungseinheiten dasselbe ist, ohne Verstoß gegen die ODR.\n\n**Frage:** Was passiert, wenn der Server `kv.get` mit `int` statt `std::string` registriert, der Client aber diese Deklaration benutzt?\n\n*Handbuch: Kapitel 1 „Ein vollständiges Beispiel“, Kapitel 11 „`inline constexpr` und `consteval`“.*"
+    },
+    {
+      "file": "include/remote/procedure.h",
+      "line": 63,
+      "pattern": "class procedure<Result\\(Args\\.\\.\\.\\)> \\{",
+      "title": "2 · procedure: Name und Signatur im Typ",
+      "description": "*Antwort zu 1:* Der Client packt einen String, der Server kann ihn nicht in `int` umwandeln: `convert_arguments` wirft, der Aufruf endet mit `invalid_arguments`. Der Compiler merkt es nicht, weil die Seiten verschiedene Deklarationen benutzen. Genau das verhindert die gemeinsame Header-Datei.\n\n---\n\n**Worauf achten**\n- Das Primärtemplate `procedure<Signature>` ist nur deklariert. Die partielle Spezialisierung `procedure<Result(Args...)>` zerlegt den Funktionstyp in Ergebnis und Argumente.\n- `operator()` **serialisiert sofort**: `pack_array(sizeof...(Args))`, dann ein Faltausdruck `(packer.pack(args), ...)`.\n- Der Konstruktor ist `consteval`. Der Name ist ein `string_view` ohne Kopie, und `consteval` erzwingt, dass er auf ein Literal mit statischer Lebensdauer zeigt.\n\n**Ausprobieren:** `std::string n = \"add\"; remote::procedure<int(int, int)> p{n};` kompiliert nicht.\n\n**Frage:** Warum serialisiert `operator()` die Argumente sofort, statt sie zu speichern und erst beim Senden zu packen?\n\n*Handbuch: Kapitel 4 „Nachrichten packen“, Kapitel 11, Kapitel 13 (Entscheidungen).*"
+    },
+    {
+      "file": "include/remote/procedure.h",
+      "line": 14,
+      "pattern": "class invocation \\{",
+      "title": "3 · invocation: ein fertig gepackter Aufruf",
+      "description": "*Antwort zu 2:* Danach müssen die Argumente nicht mehr leben. Temporäre und Referenzen sind längst weg, wenn der asynchrone Aufruf läuft, der `sbuffer` gehört dem Aufruf. Außerdem passiert die Arbeit auf dem Thread des Aufrufers und nicht auf dem gemeinsamen Strand des Clients.\n\n---\n\n**Worauf achten**\n- Eine `invocation` enthält Name, gepackte Parameter und optional eine Zeitgrenze. `Result` existiert nur im Typ und sagt `async_call`, wohin umgewandelt wird.\n- `with_timeout` ist `&&`-qualifiziert: Es geht nur auf einem Rvalue, etwa `kv::get(\"x\").with_timeout(100ms)`, und verschiebt den Puffer, statt ihn zu kopieren.\n\n**Frage:** Warum wäre ein `with_timeout` ohne `&&`, das `*this` verändert und eine Referenz zurückgibt, schlechter?\n\n*Handbuch: Kapitel 6 „Fristen“, Kapitel 11 „Member mit Referenz-Qualifizierer“.*"
+    },
+    {
+      "file": "examples/kv_store/kv_server.cpp",
+      "line": 32,
+      "pattern": "kv_store store\\{",
+      "title": "4 · Der Server des Beispiels",
+      "description": "*Antwort zu 3:* Bei `kv::get(\"x\").with_timeout(…)` gäbe es eine Referenz auf ein Temporäres. Im selben Ausdruck geht das gut, aber man speichert sie leicht in eine baumelnde Referenz. Mit `&&` entsteht ein neues Objekt. Das ist sicher und kostet nichts.\n\n---\n\n**Worauf achten**\n- Handler sind Lambdas. `put` liefert einen Wert, `get` ein `awaitable`. Der Server erkennt beides am Rückgabetyp (Station 18).\n- Alle Prozeduren kommen **vor** `start()`. Danach ändert sich die Tabelle nie, und deshalb lesen viele Threads sie ohne Sperre.\n- Der `io_context` läuft weiter unten auf mehreren Threads. Den gemeinsamen Speicher schützt ein eigener Strand (nächster Schritt).\n\n**Frage:** Die Handler zweier Verbindungen können gleichzeitig laufen. Warum braucht `kv_store` trotzdem keinen Mutex?"
+    },
+    {
+      "file": "examples/kv_store/kv_store.h",
+      "line": 19,
+      "pattern": "boost::asio::awaitable<void> put\\(",
+      "title": "4b · kv_store: Zustand auf einem Strand",
+      "description": "Jede Methode springt mit `co_spawn(strand_, …, use_awaitable)` auf den Strand des Speichers und danach zurück. Verschiedene Verbindungen laufen auf verschiedenen Strands. Ohne diesen Strand würden ihre Handler gleichzeitig auf die `std::map` zugreifen.\n\n*Handbuch: Kapitel 8 „Gemeinsamer Zustand in Handlern“.*"
+    },
+    {
+      "file": "include/remote/client.h",
+      "line": 190,
+      "pattern": "auto client::async_call\\(",
+      "title": "5 · client::async_call: der Einstieg",
+      "description": "*Antwort zu 4:* Jede Methode fasst die Map nur auf dem Strand des Speichers an. Der Strand führt nie zwei Handler gleichzeitig aus, er ist die Sperre.\n\n---\n\n**Worauf achten**\n- **Auf dem Thread des Aufrufers** passiert noch: msgid ziehen (atomar), Anfrage packen, Coroutine `call<Result>` erzeugen. Erst `co_spawn` bringt die Arbeit auf den Strand.\n- `impl_` geht als `shared_ptr` **per Wert** in die Coroutine. Der Aufruf hält `client_impl` am Leben, auch wenn der `client` zerstört wird.\n- Rückgabetyp `auto`: Was herauskommt, hängt vom Completion Token ab (`awaitable`, `future`, nichts bei Callbacks).\n\n**Vorsicht:** `call()` (ein paar Zeilen weiter) ist `async_call` mit `use_future` und `get()`. Auf dem einzigen Thread des `io_context` wartet es für immer.\n\n**Frage:** Warum zieht `async_call` die msgid auf dem Thread des Aufrufers, und warum genügt `memory_order_relaxed`?\n\n*Handbuch: Kapitel 2 „Completion Tokens“, Kapitel 3 „Griff und Implementierung“, Kapitel 6 „Nachrichten-IDs“.*"
+    },
+    {
+      "file": "include/remote/detail/protocol.h",
+      "line": 35,
+      "pattern": "struct request \\{",
+      "title": "6 · Die drei Nachrichten",
+      "description": "*Antwort zu 5:* Die msgid wird zum Packen gebraucht, und das Packen soll beim Aufrufer passieren, nicht auf dem Strand. Ein Atomic macht das ohne Sperre möglich. `relaxed` genügt, weil nur die Eindeutigkeit zählt, und `fetch_add` ist auch dann atomar.\n\n---\n\n**Etappe II: Hinaus auf die Leitung.** Erst das Format, dann der Weg der Anfrage bis zum Socket.\n\n**Worauf achten**\n- msgpack-rpc kennt drei Nachrichten: `[0, msgid, method, params]`, `[1, msgid, error, result]`, `[2, method, params]`. Hier werden sie zu drei Structs und einem `std::variant`.\n- Die Felder sind **Sichten** in die Zone des `object_handle` (Kommentar darüber). Sie gelten nur, solange das Handle lebt.\n- Die Structs sind trivial kopierbar: Eine Kopie kopiert nur Zeiger und Längen.\n\n**Frage:** Was ginge schief, wenn der Server das `object_handle` einer Anfrage zerstört, bevor ihr Handler fertig ist?\n\n*Handbuch: Kapitel 2 „msgpack“, „msgpack-rpc“; Kapitel 9 „Der Speicher von msgpack“.*"
+    },
+    {
+      "file": "src/protocol.cpp",
+      "line": 80,
+      "pattern": "msgpack::sbuffer pack_request\\(",
+      "title": "7 · pack_request: Bytes aneinanderhängen",
+      "description": "*Antwort zu 6:* Die Zone würde freigegeben, `req.method` und `req.params` zeigten auf freien Speicher: use-after-free. Darum bekommt `handle_request` das Handle als Parameter.\n\n---\n\n**Worauf achten**\n- Die Parameter sind schon ein fertiges msgpack-Array. msgpack-Werte begrenzen sich selbst, also werden ihre Bytes einfach mit `buffer.write` angehängt.\n- `pack_array(4)` kündigt vier Elemente an, drei packt der Packer, das vierte kommt aus dem Puffer.\n\n**Frage:** Wie viele Bytes hat `add(1, 2)` mit msgid 0, und wie sehen sie aus?\n\n*Handbuch: Kapitel 4 „Ein Aufruf Byte für Byte“.*"
+    },
+    {
+      "file": "src/client.cpp",
+      "line": 42,
+      "pattern": "struct client_impl::pending_call \\{",
+      "title": "8 · pending_call: der Treffpunkt",
+      "description": "*Antwort zu 7:* Zehn Bytes: `94` (Array, 4) · `00` (Anfrage) · `00` (msgid 0) · `a3 61 64 64` („add“) · `92 01 02` (Argumente 1, 2).\n\n---\n\n**Worauf achten**\n- Hier treffen sich der wartende Aufruf und die Leseschleife: Die Schleife legt Ergebnis oder Fehler ab und weckt den Aufruf.\n- Das Wecken übernimmt ein `steady_timer`. Er läuft zur Frist ab, `cancel()` weckt vorzeitig. `done` sagt danach, **warum** der Aufruf aufgewacht ist.\n- `response` hält das ganze Handle, `result` zeigt in seine Zone.\n- `conn` ist ein roher Zeiger, der nur verglichen wird (Station 23).\n\n**Frage:** Welche Alternativen zum Timer als Signal gibt es, und warum ist der Timer hier die einfachste?\n\n*Handbuch: Kapitel 6 „Der Timer als Signal“.*"
+    },
+    {
+      "file": "src/client.cpp",
+      "line": 95,
+      "pattern": "boost::asio::awaitable<msgpack::object_handle> client_impl::transact\\(",
+      "title": "9 · transact: eintragen, senden, warten",
+      "description": "*Antwort zu 8:* `experimental::channel`, eine Promise oder ein eigener Completion Handler in der Tabelle. Der Timer bringt die Frist mit, und der Abbruch durch den Aufrufer erreicht `async_wait` über den Cancellation Slot von selbst. Alles kommt an einem Wartepunkt zusammen.\n\n---\n\nDie wichtigste Funktion des Clients. Erkläre sie Zeile für Zeile.\n\n**Worauf achten**\n- Der `pending_call` ist eine **lokale Variable** im Coroutine-Frame. Die Tabelle bekommt nur seine Adresse.\n- `scope_exit` trägt ihn auf **jedem** Weg aus: Ergebnis, Ausnahme, Abbruch oder zerstörter Frame.\n- Nach dem Aufwachen entscheidet `done`, nicht `ec`: gesetzt heißt Antwort oder Verbindungsende. Sonst Frist (`ec` leer) oder Abbruch (`ec` gesetzt).\n- Alles läuft auf dem Strand. Zwischen `emplace` und `co_await` kommt niemand dazwischen.\n\n**Ausprobieren:** Setze Haltepunkte auf `async_wait` hier und auf `call.complete()` in `receive_responses`, dann:\n\n>> ./build/Debug/tests/remote_tests \"calls return the result of the handler\"\n\n**Frage:** Frist läuft ab und im selben Moment kommt die Antwort: Was bekommt der Aufrufer, und warum ist das korrekt?\n\n*Handbuch: Kapitel 6 „`transact`: senden und warten“, „Der Timer als Signal“; Kapitel 9 „Der Zeiger auf `pending_call`“.*"
+    },
+    {
+      "file": "src/client.cpp",
+      "line": 25,
+      "pattern": "std::chrono::steady_clock::time_point deadline_after\\(",
+      "title": "10 · deadline_after: Zeit ohne Überlauf",
+      "description": "*Antwort zu 9:* Die Antwort, sofern sie vor dem Fortsetzen eingetragen wurde. Der Timer-Handler steht dann vielleicht schon mit „Erfolg“ in der Warteschlange, aber `complete()` hat `done` gesetzt, und `transact` prüft `done` zuerst. Eine vorhandene Antwort als Zeitüberschreitung zu melden wäre falsch.\n\n---\n\n**Worauf achten**\n- Null oder negativ heißt „keine Frist“, also `time_point::max()`.\n- `now + timeout` kann überlaufen (`steady_clock` zählt in Nanosekunden). Deshalb wird in Millisekunden verglichen.\n- Die Frist der `invocation` hat Vorrang vor `options::call_timeout` (`value_or` in `transact`).\n\n**Frage:** Warum vergleicht der Code mit `max() - now`, statt `now + timeout` zu rechnen und auf Überlauf zu prüfen?\n\n*Handbuch: Kapitel 6 „Fristen“, Kapitel 11 „Überlauf bei `std::chrono`“.*"
+    },
+    {
+      "file": "src/connection.cpp",
+      "line": 102,
+      "pattern": "void connection::send\\(",
+      "title": "11 · send: die Schreib-Queue",
+      "description": "*Antwort zu 10:* Schon die Umwandlung von `timeout` in Nanosekunden kann überlaufen, und das ist bei vorzeichenbehafteten Ganzzahlen undefiniertes Verhalten. Hinterher prüfen geht nicht. Der Vergleich in Millisekunden rechnet nur mit Werten, die sicher passen.\n\n---\n\n**Worauf achten**\n- Auf einem Socket darf nur ein `async_write` gleichzeitig laufen. Die Queue reiht alle weiteren ein.\n- `size() == 1` nach dem Einfügen heißt: Niemand schreibt gerade, also selbst anfangen."
+    },
+    {
+      "file": "src/connection.cpp",
+      "line": 112,
+      "pattern": "void connection::write_next\\(\\)",
+      "title": "11b · write_next",
+      "description": "**Worauf achten**\n- Die laufende Nachricht **bleibt vorne in der Queue**, bis sie geschrieben ist. Das hält ihren Puffer am Leben und signalisiert `send()`, dass geschrieben wird.\n- Der Handler hält die Verbindung per `shared_from_this()` am Leben.\n- Ein Schreibfehler leert die Queue und schließt. Melden tut ihn die Leseschleife.\n\n**Frage:** Warum dürfen auf dem Server viele Handler-Coroutinen `send()` aufrufen, ohne sich abzustimmen?\n\n*Handbuch: Kapitel 5 „Nachrichten senden“.*"
+    },
+    {
+      "file": "src/connection.cpp",
+      "line": 59,
+      "pattern": "connection::connection\\(",
+      "title": "12 · Die Verbindung entsteht",
+      "description": "*Antwort zu 11:* Alle Handler einer Verbindung laufen auf deren Strand. `send()` wird also nie gleichzeitig aufgerufen, die Queue braucht keine Sperre.\n\n---\n\n**Etappe III: Auf dem Server.**\n\nDer Unpacker bekommt eine Funktion, die über Referenzen entscheidet (`reference_large_payloads`), und Grenzen (`limits_for`). Beide stehen weiter oben in der Datei.\n\n**Worauf achten**\n- `TCP_NODELAY`: Kleine Anfragen gehen sofort hinaus, ohne auf den Nagle-Algorithmus zu warten.\n- Die Grenzen werden einmal pro Verbindung aus den `options` berechnet."
+    },
+    {
+      "file": "src/connection.cpp",
+      "line": 36,
+      "pattern": "bool reference_large_payloads\\(",
+      "title": "12b · Referenzen in den Lesepuffer",
+      "description": "**Worauf achten**\n- Werte ab 64 KiB bleiben im Lesepuffer, die Zone hält den Puffer fest. Kleinere werden kopiert, damit eine kleine Anfrage keinen 64-KiB-Puffer festhält.\n- **Vorsicht:** msgpack prüft die str/bin/ext-Grenzen nur bei kopierten Werten. Referenzierte bremst die Byte-Zählung in `receive()`.\n\n*Handbuch: Kapitel 5 „Referenzen in den Lesepuffer“; Fund F13 in Kapitel 13.*"
+    },
+    {
+      "file": "src/connection.cpp",
+      "line": 47,
+      "pattern": "msgpack::unpack_limit limits_for\\(",
+      "title": "12c · Grenzen gegen Speicherangriffe",
+      "description": "**Worauf achten**\n- msgpack reserviert Speicher für alle Elemente, sobald es den Kopf eines Arrays liest. Ohne Grenze könnten fünf Bytes Gigabytes anfordern.\n- `max_elements` wird nach unten auf `min_elements` (4) begrenzt.\n\n**Frage:** Warum ist `max_elements` nach unten auf 4 begrenzt?\n\n>> ./build/Debug/tests/remote_tests \"max_elements below the size of a message is treated as 4\"\n\n*Handbuch: Kapitel 5 „Grenzen“.*"
+    },
+    {
+      "file": "src/connection.cpp",
+      "line": 70,
+      "pattern": "connection::receive\\(\\)",
+      "title": "13 · receive: Nachrichten aus dem Bytestrom",
+      "description": "*Antwort zu 12:* Schon eine msgpack-rpc-Nachricht ist ein Array mit vier Elementen. Eine kleinere Grenze würde jede Anfrage und Antwort ablehnen.\n\n---\n\n**Worauf achten**\n- **Erst parsen, dann lesen:** Ein Lesevorgang kann mehrere Nachrichten enthalten (Pipelining).\n- **Bytes zählen:** `message_size_` sammelt über mehrere Lesevorgänge, `pending` addiert, was der Unpacker noch zurückhält.\n- **Fehler übersetzen:** `size_overflow` → `message_too_large`, sonst `protocol_error`. Die Reihenfolge der `catch`-Blöcke zählt, weil `size_overflow` von `unpack_error` erbt.\n- `reserve_buffer` / `buffer_consumed`: Der Socket liest direkt in den Puffer des Unpackers.\n\n**Ausprobieren:** Vertausche die `catch`-Blöcke. Clang warnt, dass der zweite Handler nie erreicht wird. Ohne `-Werror` schlägt dann dieser Test fehl:\n\n>> ./build/Debug/tests/remote_tests \"clients reject oversized responses\"\n\n**Frage:** Ein Angreifer schickt den Kopf eines 4-GiB-Strings und dann tröpfchenweise Daten. Wann und wodurch wird die Verbindung geschlossen?\n\n*Handbuch: Kapitel 5 „Nachrichten lesen: `receive()`“.*"
+    },
+    {
+      "file": "src/protocol.cpp",
+      "line": 51,
+      "pattern": "message parse_message\\(",
+      "title": "14 · parse_message: Prüfen und Zerlegen",
+      "description": "*Antwort zu 13:* Der Kopf allein schadet nicht: Der String wird referenziert, msgpack prüft seine Grenze nicht. `receive()` zählt aber die verbrauchten plus die wartenden Bytes und wirft `message_too_large`, sobald `max_message_size` überschritten ist. Das passiert nach höchstens `max_message_size` Bytes, nicht nach 4 GiB.\n\n---\n\n**Worauf achten**\n- Jede Nachricht wird vollständig geprüft, bevor sie jemand benutzt. Ein Fehler ist immer `protocol_error`.\n- Benannte Initialisierer (`.msgid = …`) seit C++20.\n- `parse_method` (oben) kopiert den Namen nicht, er ist eine View in die Nachricht.\n\n**Frage:** Was passiert mit einer Antwort-Nachricht (Typ 1), die beim Server ankommt?\n\n*Handbuch: Kapitel 4 „Nachrichten zerlegen“.*"
+    },
+    {
+      "file": "src/server.cpp",
+      "line": 93,
+      "pattern": "static boost::asio::awaitable<void> accept\\(",
+      "title": "15 · accept: ein Strand je Verbindung",
+      "description": "*Antwort zu 14:* `parse_message` akzeptiert sie, `serve` findet weder `request` noch `notification` und ignoriert sie. Die Verbindung bleibt offen.\n\n---\n\n**Worauf achten**\n- Jeder Socket bekommt **seinen eigenen Strand** (`make_strand(self->executor_)`). Verschiedene Verbindungen laufen parallel.\n- Schlägt `accept` fehl (meist keine Dateideskriptoren mehr), wartet die Schleife 100 ms.\n- `stopped_` wird unter dem Mutex geprüft. Das schließt das Rennen mit `stop()`.\n- `connections_` hält `weak_ptr`: Der Server besitzt seine Verbindungen nicht.\n\n**Frage:** Warum braucht der Server einen Mutex, der Client aber nicht?\n\n*Handbuch: Kapitel 7 „Verbindungen annehmen“, Kapitel 8 „Wer berührt was“.*"
+    },
+    {
+      "file": "src/server.cpp",
+      "line": 120,
+      "pattern": "static boost::asio::awaitable<void> serve\\(",
+      "title": "16 · serve: die Leseschleife des Servers",
+      "description": "*Antwort zu 15:* Der Client hat seinen ganzen Zustand auf einem Strand. Die Verbindungsliste des Servers gehört zu keinem einzelnen Strand: Coroutinen auf vielen Strands tragen sich ein und aus, und `stop()` kommt von beliebigen Threads.\n\n---\n\n**Worauf achten**\n- Jede Anfrage bekommt **ihre eigene Coroutine**. Ein wartender Handler hält die nächsten nicht auf, Antworten können sich überholen.\n- `*req` wird kopiert, `handle` verschoben. Das bewegt nur den Zeiger auf die Zone, die Views bleiben gültig.\n- Endet die Schleife, wird die Verbindung geschlossen und ausgetragen. Antworten noch laufender Handler verwirft `send()`.\n\n**Frage:** Welche Garantie über die Reihenfolge gibt der Server bei zwei Anfragen auf derselben Verbindung?\n\n>> ./build/Debug/tests/remote_tests \"responses of asynchronous handlers arrive as they complete\"\n\n*Handbuch: Kapitel 7 „Die Leseschleife“.*"
+    },
+    {
+      "file": "include/remote/server.h",
+      "line": 139,
+      "pattern": "void server::add_procedure\\(",
+      "title": "17 · add_procedure: die Typlöschung",
+      "description": "*Antwort zu 16:* Keine über die Reihenfolge der Antworten. Garantiert ist nur, dass Handler derselben Verbindung nicht gleichzeitig laufen (ein Strand). Die Zuordnung macht die msgid.\n\n---\n\nAus vielen Handler-Typen wird ein einziger: `procedure_handler` (weiter oben), eine `std::function` von msgpack-Parametern auf `awaitable<sbuffer>`.\n\n**Worauf achten**\n- Die `static_assert`s prüfen zur Übersetzungszeit, ob der Handler zur Signatur passt.\n- `std::decay_t<Args>`: Aus `const std::string &` wird `std::string`, die Argumente gehören dem Tupel.\n- `std::make_shared<Handler>`: `std::function` verlangt kopierbare Funktionsobjekte, das Lambda mit `shared_ptr` ist es immer.\n- `awaitable_value<…>::type` braucht in C++20 kein `typename`.\n\n**Frage:** Wo genau geht die Typinformation verloren, und was weiß `server_impl` danach noch?\n\n*Handbuch: Kapitel 7 „Prozeduren registrieren: die Typlöschung“.*"
+    },
+    {
+      "file": "include/remote/server.h",
+      "line": 53,
+      "pattern": "Tuple convert_arguments\\(",
+      "title": "18 · convert_arguments und invoke",
+      "description": "*Antwort zu 17:* Im Lambda, das an `add_handler` geht. Es kennt den Handler-Typ, wird aber als `procedure_handler` gespeichert. `server_impl` kennt danach nur Name und Funktion. Der Rest steckt im erzeugten Code des Lambdas.\n\n---\n\n**Worauf achten**\n- Erst die Anzahl, dann die Typen prüfen. Beide Fehler werden zu `invalid_arguments` (Code 5).\n- Die Umwandlung passiert **eifrig** im Lambda aus Station 17, bevor `invoke` aufgerufen wird. Argumentfehler werden nie mit Handlerfehlern verwechselt.\n- `invoke` (weiter unten) unterscheidet mit `if constexpr` vier Fälle: `void` oder nicht, synchron oder `awaitable`. `is_awaitable` (oben) ist Primärtemplate plus partielle Spezialisierung.\n\n**Frage:** Warum nimmt `invoke` den Handler als `shared_ptr` und das Tupel per Wert statt per Referenz?\n\n*Handbuch: Kapitel 7 (vier Fälle), Kapitel 11 „`if constexpr`“.*"
+    },
+    {
+      "file": "src/server.cpp",
+      "line": 146,
+      "pattern": "static boost::asio::awaitable<void> handle_request\\(",
+      "title": "19 · handle_request: ausführen und antworten",
+      "description": "*Antwort zu 18:* `invoke` ist eine Coroutine, deren Frame den erzeugenden Aufruf überlebt. Referenzen könnten baumeln. Per Wert bzw. als `shared_ptr` gehört beides dem Frame.\n\n---\n\n**Worauf achten**\n- `handle` wird nie benutzt, es hält nur die Zone am Leben (`[[maybe_unused]]`).\n- `handlers_.find(req.method)` sucht mit einem `string_view` in einer Map mit `std::string`-Schlüsseln. Das geht dank **heterogener Suche** mit `transparent_string_hash` (oben in der Datei) und `std::equal_to<>`.\n- Jeder Weg endet mit genau einer Antwort: Ergebnis, `unknown_procedure`, `invalid_arguments` oder `procedure_failed`.\n\n**Frage:** Was ist der Unterschied zwischen `it->second(req.params)` und dem `co_await` darunter? Wann läuft der Handler wirklich?\n\n*Handbuch: Kapitel 7 „Eine Anfrage ausführen“, Kapitel 11 „Heterogene Suche“.*"
+    },
+    {
+      "file": "src/protocol.cpp",
+      "line": 112,
+      "pattern": "msgpack::sbuffer pack_error\\(",
+      "title": "20 · Antworten und Fehlerobjekte packen",
+      "description": "*Antwort zu 19:* `it->second(...)` wandelt die Argumente um (eifrig, ggf. `invalid_arguments`) und erzeugt das `awaitable`. Das ist lazy: Der Handler läuft erst bei `co_await`, und von dort kommen auch seine Ausnahmen.\n\n---\n\n**Etappe IV: Der Rückweg.**\n\n**Worauf achten**\n- Erfolg (`pack_result`, darüber): `[1, msgid, nil, result]`, das Ergebnis wird angehängt.\n- Fehler: `[1, msgid, [code, message], nil]`. Das Fehlerobjekt legt `remote` fest, die Spezifikation lässt es offen.\n- Die Codes 4, 5 und 6 gehören zum Format auf der Leitung.\n\n**Frage:** Welche Codes aus `remote::error` können über die Leitung gehen, welche entstehen nur lokal?\n\n*Handbuch: Kapitel 4 „Fehler auf der Leitung“, Kapitel 10 „Die Fehlercodes“.*"
+    },
+    {
+      "file": "src/client.cpp",
+      "line": 126,
+      "pattern": "boost::asio::awaitable<void> client_impl::receive_responses\\(",
+      "title": "21 · receive_responses: die Leseschleife des Clients",
+      "description": "*Antwort zu 20:* Über die Leitung: `unknown_procedure` (4), `invalid_arguments` (5), `procedure_failed` (6). Nur lokal: `not_connected`, `protocol_error`, `message_too_large`, `invalid_result`, `timed_out`, `msgid_in_use`.\n\n---\n\n**Worauf achten**\n- msgid nicht in der Tabelle: Der Aufruf wurde abgebrochen oder ist abgelaufen, die späte Antwort wird verworfen.\n- Bei Erfolg wandert das ganze Handle in den `pending_call`.\n- `complete()` setzt nur `done` und bricht den Timer ab. Der Wartende läuft erst weiter, wenn diese Schleife den Strand freigibt.\n- Am Ende: schließen, `connection_` nur zurücksetzen, wenn es noch dieselbe ist, alle Aufrufe auf dieser Verbindung scheitern lassen.\n\n**Frage:** Warum die Prüfung `self->connection_ == conn` vor dem Zurücksetzen?\n\n*Handbuch: Kapitel 6 „Antworten empfangen“.*"
+    },
+    {
+      "file": "include/remote/client.h",
+      "line": 92,
+      "pattern": "boost::asio::awaitable<Result> client_impl::call\\(",
+      "title": "22 · call<Result>: das Ergebnis",
+      "description": "*Antwort zu 21:* Inzwischen kann schon eine neue Verbindung da sein (`attach` schließt die alte, deren Schleife endet erst danach). Ohne Prüfung würde die alte Schleife die neue Verbindung zurücksetzen.\n\n---\n\n`transact` liefert ein Handle aus Ergebnisobjekt und Zone der Antwort. `call<Result>` wandelt es in den deklarierten Typ um. Passt der Server nicht zur Deklaration, scheitert der Aufruf mit `invalid_result`.\n\n>> ./build/Debug/tests/remote_tests \"results that do not match the declared type are reported\""
+    },
+    {
+      "file": "src/protocol.cpp",
+      "line": 125,
+      "pattern": "std::exception_ptr make_exception\\(",
+      "title": "22b · make_exception: Fehler vom Server",
+      "description": "**Worauf achten**\n- Nur die Codes 4 bis 6 werden übernommen, alles andere wird `procedure_failed` mit dem gesendeten Text. Ein fremder Server kann keine lokalen Codes wie `timed_out` vortäuschen.\n- Ein bloßer String (andere Implementierungen) wird auch verstanden.\n- Die Ausnahme ist immer `system_error`. `co_spawn` reicht sie an das Token weiter.\n\n**Frage:** Wie prüft ein Aufrufer, ob ein Aufruf an einer unbekannten Prozedur gescheitert ist?\n\n*Handbuch: Kapitel 10 „Wie ein Fehler beim Aufrufer ankommt“.*"
+    },
+    {
+      "file": "src/client.cpp",
+      "line": 86,
+      "pattern": "void client_impl::attach\\(",
+      "title": "23 · Wiederverbinden",
+      "description": "*Antwort zu 22:* `catch (const boost::system::system_error &e)` und `e.code() == remote::error::unknown_procedure`. `e.what()` enthält die Meldung des Servers.\n\n---\n\n**Etappe V: Die Ränder.**\n\n**Worauf achten**\n- `attach` schließt eine alte Verbindung und startet für die neue eine eigene Leseschleife. Die alte Schleife lässt die Aufrufe auf der alten Verbindung scheitern."
+    },
+    {
+      "file": "src/client.cpp",
+      "line": 164,
+      "pattern": "void client_impl::fail_pending_calls\\(",
+      "title": "23b · fail_pending_calls",
+      "description": "**Worauf achten**\n- Gefiltert wird nach `conn`. Aufrufe auf der neuen Verbindung bleiben unberührt.\n- Die Schleife ist sicher, obwohl jeder geweckte Aufruf sich selbst austrägt: Geweckte Coroutinen laufen erst, wenn die Schleife fertig ist.\n\n**Frage:** Was wäre falsch, wenn `complete()` die wartende Coroutine sofort fortsetzen würde?\n\n*Handbuch: Kapitel 8 „Schleife über die Tabelle, während Coroutinen sich austragen“.*"
+    },
+    {
+      "file": "src/client.cpp",
+      "line": 182,
+      "pattern": "void client_impl::close\\(\\)",
+      "title": "24 · Schließen und zerstören",
+      "description": "*Antwort zu 23:* Die Coroutine würde sich mitten in der Schleife aus `pending_calls_` austragen und den Iterator ungültig machen. So setzt Asio sie später über die Warteschlange des Strands fort.\n\n---\n\n**Worauf achten**\n- `notify` (darüber) und `close` darf man von jedem Thread aufrufen. Sie **schicken** ihre Arbeit mit `dispatch` auf den Strand.\n- Das Lambda hält `client_impl` per `shared_from_this()` am Leben.\n- Der Destruktor des `client` (weiter unten) schließt nur und darf nicht werfen.\n\n**Frage:** Der Nutzer zerstört den `client`, während ein Aufruf wartet. Welche Objekte leben noch, wer hält sie, und wie endet der Aufruf?\n\n>> ./build/Debug/tests/remote_tests \"closing the client fails pending calls\"\n\n*Handbuch: Kapitel 9 „Wenn der Nutzer seinen Griff zerstört“.*"
+    },
+    {
+      "file": "src/server.cpp",
+      "line": 74,
+      "pattern": "void stop\\(\\) \\{",
+      "title": "25 · Den Server stoppen",
+      "description": "*Antwort zu 24:* `client_impl` lebt weiter, gehalten von den Coroutinen (`self`). Die Verbindung hält die Leseschleife. `close()` kam per `dispatch`, die Leseschleife bemerkt es und lässt den Aufruf mit `operation_aborted` scheitern. Danach fällt der letzte `shared_ptr`.\n\n---\n\n**Worauf achten**\n- Der Acceptor wird auf seinem Strand geschlossen, jede Verbindung auf ihrem.\n- `weak_ptr::lock()` überspringt Verbindungen, die gerade enden. `stopped_` unter dem Mutex lässt keine neue durchrutschen.\n\n**Frage:** Was bekommt ein Client, dessen Aufruf gerade auf dem Server läuft, wenn der Server gestoppt wird?\n\n*Handbuch: Kapitel 7 „Stoppen“.*"
+    },
+    {
+      "file": "include/remote/error.h",
+      "line": 14,
+      "pattern": "enum class error \\{",
+      "title": "26 · Fehlercodes",
+      "description": "*Antwort zu 25:* Die Verbindung wird geschlossen, die Antwort des Handlers verwirft `send()`. Der Client sieht das Verbindungsende, der Aufruf scheitert mit einem Transportfehler wie `eof` oder `connection_reset`.\n\n---\n\n**Worauf achten**\n- Die Spezialisierung von `is_error_code_enum` (unten) erlaubt die Umwandlung in `error_code`. `make_error_code` findet Boost per ADL.\n- Dadurch funktionieren `ec == remote::error::timed_out` und `throw system_error{error::not_connected}`.\n- Die Kategorie in `src/error.cpp` ist ein funktionslokales `static`.\n\n**Frage:** Warum muss `error_category()` immer dasselbe Objekt zurückgeben?\n\n*Handbuch: Kapitel 10 „Die Fehlercodes“, Kapitel 11 „`error_category` und ADL“.*"
+    },
+    {
+      "file": "tests/test_client_server.cpp",
+      "line": 127,
+      "pattern": "T run\\(asio::awaitable<T> task\\) \\{",
+      "title": "27 · Die Tests als Werkzeug",
+      "description": "*Antwort zu 26:* `error_code` vergleicht Kategorien über ihre Adresse. Zwei Kategorie-Objekte machen gleiche Codes ungleich.\n\n---\n\nFast jeder Test läuft über `run()`: Coroutine starten, `io_context` auf dem Test-Thread betreiben, bis sie fertig ist, nach zehn Sekunden abbrechen statt hängen.\n\n**Frage:** Warum betreiben die Tests den `io_context` auf dem Test-Thread selbst statt in einem Hintergrund-Thread?"
+    },
+    {
+      "file": "tests/test_client_server.cpp",
+      "line": 504,
+      "pattern": "late responses to cancelled calls are discarded",
+      "title": "27b · Abbruch und späte Antworten",
+      "description": "**Worauf achten**\n- `operator||` wartet auf das erste Ereignis und bricht das andere ab. Der Abbruch erreicht über den Cancellation Slot das `async_wait` in `transact`.\n- Die späte Antwort auf den abgebrochenen Aufruf kommt an, während der zweite wartet. Die Leseschleife findet ihre msgid nicht und verwirft sie.\n\n**Ausprobieren:** Entferne die `scope_exit`-Zeile in `transact` und starte diesen Test im ASan-Build. ASan meldet heap-use-after-free. Danach wiederherstellen.\n\n>> ./build/asan/tests/remote_tests \"late responses to cancelled calls are discarded\"\n\n*Handbuch: Kapitel 12 „Die Teststrategie“.*"
+    },
+    {
+      "title": "Prüfe dich selbst",
+      "description": "*Antwort zu 27:* Deterministisch und leicht zu debuggen: ein Thread, `run()` kehrt erst mit dem Ergebnis zurück. Mehrere Threads testet ein eigener Test („blocking calls can be made from many threads“).\n\n---\n\n# Prüfe dich selbst\n\nOhne Blick in den Code:\n\n1. **Weg eines Aufrufs:** `co_await client.async_call(add(1, 2))` von der Deklaration bis zum Ergebnis, mit Strand und Besitzer an jeder Stelle.\n2. **Zuordnung:** Wie findet eine Antwort ihren Aufrufer, und was passiert, wenn er nicht mehr wartet?\n3. **Vier Arten aufzuwachen:** Antwort, Frist, Abbruch, Verbindungsende. Warum entscheidet `done`?\n4. **Nebenläufigkeit:** Warum genau ein Mutex, und was schützen die Strands?\n5. **Lebensdauer:** Warum `self` als `shared_ptr` per Wert? Was hält die Zone einer Anfrage am Leben?\n6. **Typen:** Wie kommt ein beliebiger Handler in eine `std::function`? Wo prüft der Compiler, wo kann es zur Laufzeit scheitern?\n7. **Robustheit:** Welche drei Grenzen schützen den Server, und wo greift jede?\n8. **Entscheidungen:** Drei Entscheidungen aus Kapitel 13 des Handbuchs, mit Begründung und verworfener Alternative."
+    }
+  ]
+}

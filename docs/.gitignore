@@ -1,0 +1,2 @@
+# Build products: typst compile --root . docs/handbuch/handbuch.typ (and docs/tour/tour.typ)
+*.pdf
