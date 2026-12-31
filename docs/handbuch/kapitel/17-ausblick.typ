@@ -61,9 +61,9 @@ Auch die Erweiterungen aus 0.3.0 sind gebaut. Die Tabelle nennt, was man an jede
   caption: [Die Erweiterungen aus 0.3.0 und wo sie stehen.],
 )
 
-== Grenzen von 0.4.0
+== Grenzen nach 0.4.0
 
-Die folgenden Grenzen sind bis auf eine bewusst: Jede hätte die Bibliothek größer gemacht, als ihr Zweck verlangt. Die Ablehnungen ohne Grenze dagegen sind ein offener Fund. Jede lässt sich beheben, und jede Lösung ist ein gutes Lernprojekt.
+Die folgenden Grenzen sind bis auf zwei bewusst: Jede hätte die Bibliothek größer gemacht, als ihr Zweck verlangt. Kredit ohne Grenze und Ausnahmen beim Starten eines Lesevorgangs dagegen sind offene Funde. Die Ablehnungen ohne Grenze, die in 0.4.0 hier standen, sind seither behoben (F34, @kap-sitzung-ablehnungen). Jede Grenze lässt sich beheben, und jede Lösung ist ein gutes Lernprojekt.
 
 === Streams nur in eine Richtung
 
@@ -77,13 +77,17 @@ Ein `generator` verbietet `co_await` (@kap-techniken). Ein Handler kann vor dem 
 
 Der Client verbindet sich nur neu mit dem Endpunkt oder Hostnamen, mit dem er sich über `async_connect` verbunden hat, also über TCP. Einen Strom, den `attach` bekam, etwa eine TLS-Verbindung nach dem Handshake oder einen Unix-Domain-Socket, kann er nicht neu herstellen (@kap-client-wiederverbinden). Aufrufe über Peers, Streams und Benachrichtigungen werden ohnehin nicht erneut gesendet (E56). *Lösung:* eine Fabrik für Verbindungen, eine asynchrone Funktion, die einen neuen verbundenen Strom liefert, etwa „TCP verbinden, dann TLS-Handshake“, und die die Coroutine des Wiederverbindens aufruft. Dazu muss man eine asynchrone Funktion mit Completion Token typlöschen, etwa mit `any_completion_handler`.
 
-=== Ablehnungen ohne Grenze
+=== Kredit ohne Grenze
 
-An der Grenze von `max_in_flight` hält eine Seite das Lesen nur an, wenn sie weder auf eine eigene Antwort wartet noch einen Stream bedient, der auf Kredit wartet. Sonst liest sie weiter und beantwortet jede weitere Anfrage mit einer Ablehnung, `overloaded` oder beim Auslaufen `shutting_down` (@kap-sitzung-gegendruck). Eine Ablehnung belegt keinen Platz; sie steht nur in der Schreib-Queue der Verbindung. Schickt die Gegenseite weiter Anfragen und liest selbst nichts, wächst diese Queue ohne Grenze. Begrenzt ist das nur durch `call_timeout`, das voreingestellt aus ist, und im Fall des Streams gar nicht: Den Kredit gewährt der Leser des Streams, also gerade die Gegenseite. Ein Client kann so einen Server, der Stream-Prozeduren anbietet, zum unbegrenzten Puffern bringen (F34 in @kap-entscheidungen). *Lösung:* Ablehnungen bis zu ihrem Schreiben gegen ein kleines eigenes Budget zählen und am Ende des Budgets die Verbindung schließen oder das Lesen doch anhalten. Gröber, aber allgemeiner wäre eine Obergrenze für die Schreib-Queue der Verbindung. Daran lernt man, dass Gegendruck erst vollständig ist, wenn jede Nachricht zählt, die eine Seite auf fremden Anstoß schreibt.
+Einen Stream bremst allein der Kredit, den sein Leser gewährt (@kap-streams-kredit). Ein einzelnes `remote.credit` kann bis zu 2#super[32] − 1 Elemente erlauben, mehrere zusammen bis 2#super[64] − 1. Gewährt eine Gegenseite so viel und liest dann nichts, reiht `send_items` Elemente ein, solange der Generator welche liefert: `wait_for_credit` kehrt sofort zurück, solange Kredit da ist, und nichts wartet darauf, dass die Elemente auch geschrieben werden. Läuft der Generator auf dem Strand der Verbindung und endet nie, hält die Schleife zudem nie an, denn weder der Generator noch das Warten auf Kredit noch das Einreihen gibt den Strand ab. Ein Generator auf einem eigenen Executor (@kap-server-executor) gibt ihn bei jedem Element ab, die Queue wächst aber ebenso. Anders als die Ablehnungen kostet das die Gegenseite nicht einmal viele Anfragen: ein Aufruf, ein Kredit, dann Schweigen (F41 in @kap-entscheidungen). *Lösung:* Elemente zählen, bis sie geschrieben sind, über ein Token in `keep_alive` wie die Ablehnungen, und vor dem nächsten Element warten, solange mehr als ein Fenster ungeschrieben in der Queue steht. Daran lernt man, dass Kredit Gegendruck zwischen Anwendungen ist und den Gegendruck des Transports nicht ersetzt.
+
+=== Ausnahmen beim Starten eines Lesevorgangs
+
+Die Leseschleife fängt jede Ausnahme und beendet damit die Sitzung geordnet (@kap-fehler-verbindung). Eine Ausnahme aus dem Starten eines Lesevorgangs erreicht sie aber nicht. Bei `co_await` startet Asio die Operation erst, wenn die Coroutine angehalten ist, in `awaitable_frame_base::resume()` nach `coro_.resume()`, außerhalb ihres Rumpfs. Wirft der Strom dabei, etwa `bad_alloc`, verlässt die Ausnahme `run()` des `io_context`. Die Leseschleife wird nie fortgesetzt: Sie schließt die Verbindung nicht, lässt keinen wartenden Aufruf scheitern und gibt keinen Grund zurück (F42 in @kap-entscheidungen). Ein Test, dessen Strom beim zweiten Lesen warf, zeigte das bei der Arbeit an F37; geprüft wird F37 deshalb über einen Schreibvorgang, den das Verteilen startet. *Lösung:* `any_stream` fängt Ausnahmen beim Starten einer Operation und schließt die Operation mit einem Fehlercode ab, den `error_code_for` liefert. Dabei lernt man, wo bei Coroutinen von Asio der Rumpf endet und die Maschinerie beginnt, und wie man eine Operation abschließt, deren Handler schon verschoben sein kann.
 
 === Keine Grenze für eigene Aufrufe
 
-Der Gegendruck schützt eine Seite vor dem, was die Gegenseite schickt, nicht vor sich selbst. Eigene Aufrufe stehen ohne Schranke in der Schreib-Queue der Verbindung: Wer schneller aufruft, als die Gegenseite liest, füllt den eigenen Speicher. *Lösung:* eine Option für die Zahl eigener Aufrufe in Bearbeitung, an deren Grenze `async_call` wartet, bis ein Platz frei wird, wie an einem asynchronen Semaphor. Dabei lernt man, wie Wartende fair bedient werden und wie Abbruch und Fristen schon für das Warten auf den Platz gelten. Eine Obergrenze für die Schreib-Queue, wie sie der vorige Abschnitt erwägt, bremste auch eigene Aufrufe, unterschiede aber nicht, wessen Nachrichten warten.
+Der Gegendruck schützt eine Seite vor dem, was die Gegenseite schickt, nicht vor sich selbst. Eigene Aufrufe stehen ohne Schranke in der Schreib-Queue der Verbindung: Wer schneller aufruft, als die Gegenseite liest, füllt den eigenen Speicher. *Lösung:* eine Option für die Zahl eigener Aufrufe in Bearbeitung, an deren Grenze `async_call` wartet, bis ein Platz frei wird, wie an einem asynchronen Semaphor. Dabei lernt man, wie Wartende fair bedient werden und wie Abbruch und Fristen schon für das Warten auf den Platz gelten. Eine Obergrenze für die ganze Schreib-Queue bremste auch eigene Aufrufe, unterschiede aber nicht, wessen Nachrichten warten. Deshalb zählen die Ablehnungen in einem eigenen Budget (E61).
 
 === Fristen bleiben lokal
 
@@ -99,7 +103,7 @@ Prozeduren werden vor dem Start registriert, beim Client vor dem Verbinden. Dana
 
 === Wenig Einblick im Betrieb
 
-`remote` schreibt kein Log und zählt nichts. Abgewiesene Aufrufe sieht nur die Gegenseite, verworfene Benachrichtigungen niemand: Ist eine Seite an ihrer Grenze und wartet selbst auf Antworten, verwirft sie Benachrichtigungen über der Grenze, weil sie niemandem einen Fehler melden kann. Auch der Kontext eines Aufrufs sagt nichts über die Gegenstelle, weder ihre Adresse noch eine Identität aus TLS. *Lösung:* ein Beobachter in den Optionen, mit Rückrufen für Ereignisse wie „Aufruf abgewiesen“, „Benachrichtigung verworfen“ oder „Verbindung beendet, mit Grund“, und eine Möglichkeit, einer Sitzung beim Annehmen Daten mitzugeben, die der Kontext weiterreicht. Die Kunst liegt darin, dass beides nichts kostet, wenn es niemand benutzt, und dass klar ist, auf welchem Strand ein Rückruf läuft.
+`remote` schreibt kein Log und zählt nichts. Abgewiesene Aufrufe sieht nur die Gegenseite, verworfene Benachrichtigungen niemand, und eine Verbindung, die wegen zu vieler Ablehnungen endet, nur, wer auf ihr gerade einen Aufruf wartet: Ist eine Seite an ihrer Grenze und wartet selbst auf Antworten, verwirft sie Benachrichtigungen über der Grenze, weil sie niemandem einen Fehler melden kann. Auch der Kontext eines Aufrufs sagt nichts über die Gegenstelle, weder ihre Adresse noch eine Identität aus TLS. *Lösung:* ein Beobachter in den Optionen, mit Rückrufen für Ereignisse wie „Aufruf abgewiesen“, „Benachrichtigung verworfen“ oder „Verbindung beendet, mit Grund“, und eine Möglichkeit, einer Sitzung beim Annehmen Daten mitzugeben, die der Kontext weiterreicht. Die Kunst liegt darin, dass beides nichts kostet, wenn es niemand benutzt, und dass klar ist, auf welchem Strand ein Rückruf läuft.
 
 == Erweiterungen zum Lernen
 
@@ -115,7 +119,8 @@ Jeder Eintrag nennt das Thema, das man beim Bauen lernt. Die schweren Einträge 
     [Zähler für abgewiesene Aufrufe und verworfene Benachrichtigungen, abrufbar über eine eingebaute Prozedur], [Zustand auf dem Strand ohne Lock; die eigene API benutzen],
     [`kv_store` zusätzlich über einen Unix-Domain-Socket anbieten], [`server::serve`, das Concept `async_stream`, Akzeptoren für lokale Endpunkte],
     table.cell(colspan: 2, text(weight: "bold")[Mittel]),
-    [Ablehnungen gegen ein Budget zählen oder die Schreib-Queue begrenzen (F34)], [vollständiger Gegendruck: jede Nachricht zählen, die eine Seite auf fremden Anstoß schreibt],
+    [Elemente eines Streams bis zu ihrem Schreiben zählen (F41)], [vollständiger Gegendruck: jede Nachricht zählen, die eine Seite auf fremden Anstoß schreibt],
+    [Ausnahmen beim Starten einer Operation in Fehlercodes verwandeln (F42)], [wo bei Coroutinen von Asio der Rumpf endet; Ausnahmesicherheit beim Typlöschen],
     [Eine Grenze für eigene Aufrufe in Bearbeitung], [asynchrone Semaphoren, Fairness, Abbruch beim Warten],
     [Eine Fabrik für Verbindungen, damit auch TLS und Unix-Domain-Sockets wieder verbinden], [asynchrone Funktionen typlöschen, `any_completion_handler`],
     [Handler zur Laufzeit hinzufügen und entfernen], [Kopieren beim Schreiben, `std::atomic<std::shared_ptr>`],
@@ -128,7 +133,7 @@ Jeder Eintrag nennt das Thema, das man beim Bauen lernt. Die schweren Einträge 
     [Fristen über die Leitung mit `remote.deadline`], [Zeit in verteilten Systemen, Dauer statt Uhrzeit],
     [Ein Fuzzer für die Sitzung: Folgen gültiger Nachrichten über eine Pipe, mit eigenem Mutator], [strukturbewusstes Fuzzing, `LLVMFuzzerCustomMutator`, Zustand über Nachrichten hinweg],
   ),
-  caption: [Erweiterungen für 0.4.0, geordnet nach Aufwand.],
+  caption: [Erweiterungen für den Stand nach 0.4.0, geordnet nach Aufwand.],
 )
 
 == Ein Lernpfad
@@ -145,7 +150,7 @@ Das Handbuch ist so geordnet, dass es sich von vorn nach hinten lesen lässt. We
 + *Bauen.* Eine Erweiterung aus der Tabelle oben umsetzen, mit Test, der ohne die Änderung scheitert. Streams als Argumente oder eine Grenze für eigene Aufrufe berühren fast jedes Kapitel.
 
 #fragen(
-  [Wie löst 0.4.0 den Gegendruck, den 0.3.0 als Grenze nannte, warum hält eine Seite, die selbst auf Antworten wartet, das Lesen nicht an, und welche Lücke bleibt dadurch?],
+  [Wie löst 0.4.0 den Gegendruck, den 0.3.0 als Grenze nannte, warum hält eine Seite, die selbst auf Antworten wartet, das Lesen nicht an, und wie bleiben die Ablehnungen trotzdem begrenzt?],
   [Welche Abwägung steckt in einer Abstraktion des Transports über ein Template oder über Typlöschung, und wie hat `remote` entschieden?],
   [Warum verbindet sich ein Client über TLS nicht von selbst neu, und wie ließe sich das ändern?],
   [Warum kann ein Generator nicht zwischen zwei Elementen warten, und was bietet `remote` stattdessen?],

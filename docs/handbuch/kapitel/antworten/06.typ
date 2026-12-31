@@ -19,7 +19,7 @@ Nur der Leser kann diese Antworten empfangen. Ein Handler, der die andere Seite 
 ]
 
 #fa(5)[Warum lehnt die Sitzung Aufrufe am Limit ab, statt sie einzureihen, und was kann der Aufrufer mit `overloaded` anfangen?][
-Eingereihte Aufrufe kosteten Speicher ohne Grenze, und ein verschachtelter Rückruf in eine Seite am Limit wartete auf einen Platz, den sein eigener Aufrufer hält. Eine Ablehnung kostet nur eine kurze Fehlerantwort. `overloaded` erfüllt `retryable` und `not_executed`: Der Aufrufer weiß, dass nichts ausgeführt wurde, und kann den Aufruf gefahrlos wiederholen; ein Client mit `max_attempts > 1` tut das selbst nach einer Wartezeit.
+Eingereihte Aufrufe kosteten Speicher ohne Grenze, und ein verschachtelter Rückruf in eine Seite am Limit wartete auf einen Platz, den sein eigener Aufrufer hält. Eine Ablehnung kostet nur eine kurze Fehlerantwort, und damit auch die Ablehnungen begrenzt bleiben, schließt die Sitzung die Verbindung, wenn mehr als `max_queued_refusals` ungeschrieben warten. `overloaded` erfüllt `retryable` und `not_executed`: Der Aufrufer weiß, dass nichts ausgeführt wurde, und kann den Aufruf gefahrlos wiederholen; ein Client mit `max_attempts > 1` tut das selbst nach einer Wartezeit.
 ]
 
 #fa(6)[Wie erreicht ein Abbruch den Handler auf der anderen Seite, und warum ist `remote.cancel` eine Benachrichtigung?][

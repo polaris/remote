@@ -10,7 +10,7 @@
   untertitel: "Systemhandbuch: typisiertes msgpack-rpc für C++20 auf Boost.Asio",
   autor: "Jan Deinhard",
   datum: "Dezember 2026",
-  stand: "Stand: Version 0.4.0",
+  stand: "Stand: nach Version 0.4.0",
 )
 
 #include "kapitel/01-ueberblick.typ"

@@ -123,9 +123,11 @@ Den zweiten Schritt macht die Sitzung, wenn sie die Nachricht abschickt. Erst do
 
 #auszug("src/protocol.cpp", "msgpack::sbuffer pack_request_header(")
 
+Der Puffer bekommt gleich die Größe, die der Kopf braucht: `header_overhead`, 32 Bytes für den Kopf des Arrays, Typ, ID und den Kopf des Strings, dazu den Namen. Ein `msgpack::sbuffer` mit seiner Voreinstellung reserviert 8 KiB, und weil eine Nachricht ihre Puffer hält, bis sie geschrieben ist, belegte bis 0.4.0 jede wartende Nachricht mindestens 16 KiB (F35). Ein Wert, dessen Größe erst beim Packen feststeht, wie die Argumente oben, beginnt mit `value_buffer()`, 64 Bytes, und wächst bei Bedarf.
+
 Kopf und Nutzlast kommen in eine `outgoing_message`:
 
-#auszug("include/remote/detail/protocol.h", "struct outgoing_message {", davor: 3)
+#auszug("include/remote/detail/protocol.h", "struct outgoing_message {", davor: 7)
 
 Die Verbindung schreibt `header`, `payload` und `shared_payload` nacheinander, mit einem sammelnden Schreiben (Gather-Write), das die Puffer der Reihe nach auf den Bytestrom legt, ohne sie vorher in einen Puffer zu kopieren (@kap-verbindung-senden). Das funktioniert, weil msgpack-Werte sich selbst begrenzen (@kap-grundlagen-msgpack): Der Kopf `94` kündigt vier Elemente an, die nächsten drei Werte sind Typ, ID und Name, und der vierte Wert ist das, was danach auf der Leitung folgt, egal aus welchem Puffer es kam. Der Empfänger sieht eine gewöhnliche Nachricht.
 

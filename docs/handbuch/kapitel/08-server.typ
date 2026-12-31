@@ -240,12 +240,12 @@ Jeder Client und jeder Server bietet eine Prozedur an, ohne dass jemand sie regi
 
 `start()` vervollständigt die Tabelle um die eingebauten Prozeduren, friert sie ein und setzt `started_` als Letztes; der Kommentar sagt, warum: Sobald `serve()` auf einem anderen Thread `started_` sieht, darf es Sitzungen anlegen, und die brauchen die fertige Tabelle. Hat der Server einen Acceptor, startet `start()` die Annahmeschleife auf dessen Executor, dem Strand des Servers:
 
-#auszug("src/server.cpp", "    static boost::asio::awaitable<void> accept(std::shared_ptr<server_impl> self) {", markiert: ("async_accept(self->executor_", "no_delay", "add_session("))
+#auszug("src/server.cpp", "    static boost::asio::awaitable<void> accept(std::shared_ptr<server_impl> self) {", markiert: ("async_accept(self->executor_", "disable_nagle(socket);", "add_session("))
 
 - `async_accept(self->executor_, …)` gibt dem neuen Socket den Executor des Servers, nicht den Strand des Acceptors. Den Strand der Verbindung legt erst `add_session` an.
 - `operation_aborted` heißt: `stop()` oder `async_stop` hat den Acceptor geschlossen. Die Schleife endet.
 - Jeder andere Fehler ist meist ein Mangel an Dateideskriptoren (`EMFILE`). Die Schleife wartet dann 100 ms, statt in einer engen Schleife immer wieder zu scheitern, bis Verbindungen geschlossen werden.
-- `TCP_NODELAY` setzt jetzt, wer den Socket anlegt; die Verbindung kennt nur einen Bytestrom (@kap-verbindung-strom). Scheitert es, ist das kein Fehler: Die Gegenseite hat dann schon aufgelegt, und das meldet der erste Lesevorgang.
+- `TCP_NODELAY` setzt jetzt, wer den Socket anlegt, hier wie im Client mit `disable_nagle` aus `detail/tcp.h`; die Verbindung kennt nur einen Bytestrom (@kap-verbindung-strom). Scheitert es, ist das kein Fehler: Die Gegenseite hat dann schon aufgelegt, und das meldet der erste Lesevorgang.
 - Gibt `add_session` `false` zurück, wurde der Server inzwischen gestoppt, und die Schleife endet.
 
 #auszug("src/server.cpp", "    bool add_session(any_stream stream) {", davor: 2, markiert: ("if (stopped_) {", "sessions_.emplace(s.get(), s);", "[self = shared_from_this(), s]"))

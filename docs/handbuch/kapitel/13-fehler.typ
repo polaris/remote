@@ -22,7 +22,7 @@ Drei Teile machen aus der Aufzählung einen vollwertigen Fehlercode von `boost::
 
 Ein Code ist also ein Paar aus Zahl und Kategorie. Zwei Codes sind gleich, wenn beides übereinstimmt: Die 8 der Kategorie „remote“ ist ein anderer Code als eine 8 des Betriebssystems.
 
-Die Werte von `unknown_procedure` (4), `invalid_arguments` (5), `procedure_failed` (6), `overloaded` (10) und `shutting_down` (11) gehören zum Format auf der Leitung: Sie stehen im Fehlerobjekt `[code, text]` einer Antwort (@kap-protokoll-fehler). Die übrigen verlassen den Prozess nie. Auch sie sollten sich nicht ändern, weil Nutzer sie speichern oder vergleichen könnten. `msgid_in_use` (9) wird seit 0.4.0 nicht mehr gemeldet, denn ein Aufruf überspringt Nachrichten-IDs, die noch belegt sind (@kap-sitzung-ausgehend). Der Enumerator bleibt stehen, sodass Code, der ihn nennt, weiter übersetzt.
+Die Werte von `unknown_procedure` (4), `invalid_arguments` (5), `procedure_failed` (6), `overloaded` (10) und `shutting_down` (11) gehören zum Format auf der Leitung: Sie stehen im Fehlerobjekt `[code, text]` einer Antwort (@kap-protokoll-fehler). Die übrigen verlassen den Prozess nie. Auch sie sollten sich nicht ändern, weil Nutzer sie speichern oder vergleichen könnten. `msgid_in_use` (9) wird seit 0.4.0 nicht mehr gemeldet, denn ein Aufruf überspringt Nachrichten-IDs, die noch belegt sind (@kap-sitzung-ausgehend). Der Enumerator bleibt stehen, sodass Code, der ihn nennt, weiter übersetzt; zu einer Bedingung gehört er seit F39 nicht mehr.
 
 === Fehler als Text
 
@@ -47,7 +47,7 @@ Die Beispiele stammen aus dem Test „errors and conditions can be formatted“.
     columns: (auto, 1.25fr, 1fr),
     table.header[Code][Entsteht][Trifft],
     [`not_connected`], [diese Seite, bevor etwas gesendet ist: keine Sitzung (`call_state::send`, `stream_state::begin`), Sitzung schon geschlossen (`session::start_call`); ein Peer ohne Verbindung; ein Client, der gerade neu verbindet], [einen Aufruf; beim Stream das erste `async_next`],
-    [`protocol_error`], [`receive()`: kein gültiges msgpack; `parse_message`: kein msgpack-rpc; jede andere Ausnahme in `session::run`], [alle wartenden Aufrufe der Verbindung],
+    [`protocol_error`], [`receive()`: kein gültiges msgpack; `parse_message`: kein msgpack-rpc], [alle wartenden Aufrufe der Verbindung],
     [], [`on_item`: mehr Elemente als Kredit], [nur diesen Stream],
     [`message_too_large`], [`receive()`: `max_message_size` oder `max_elements` überschritten (@kap-verbindung-grenzen)], [alle wartenden Aufrufe auf der Seite, die zu viel empfängt],
     [`unknown_procedure`], [Gegenseite, `serve_request`: Name nicht in der Handler-Tabelle, auch auf einem Client], [einen Aufruf, über die Leitung],
@@ -58,9 +58,11 @@ Die Beispiele stammen aus dem Test „errors and conditions can be formatted“.
     [`msgid_in_use`], [nirgends mehr], [–],
     [`overloaded`], [Gegenseite, `session::refuse`: kein Platz frei, während sie selbst auf Antworten oder Kredit wartet], [einen Aufruf, über die Leitung],
     [`shutting_down`], [Gegenseite, `session::refuse`, während sie ausläuft (`drain()`)], [einen Aufruf, über die Leitung],
+    [`too_many_refusals`], [diese Seite, `session::refuse`: die Gegenseite las ihre Ablehnungen nicht, mehr als `max_queued_refusals` blieben ungeschrieben (@kap-sitzung-ablehnungen)], [alle wartenden Aufrufe der Verbindung],
     [`operation_aborted` #klein[(Asio)]], [Abbruch durch den Aufrufer; `close()` oder Zerstören des Clients; Schließen eines Streams; eine pausierte Leseschleife findet die Verbindung geschlossen; ein abgebrochenes `async_stop`], [einen Aufruf, alle Aufrufe der Verbindung oder `async_stop`],
     [`already_started` #klein[(Asio)]], [ein zweites `async_next` auf demselben Stream], [dieses `async_next`],
-    [`eof`, `connection_reset` … #klein[(Asio)]], [Transport, beim Lesen oder beim Verbinden], [alle wartenden Aufrufe der Verbindung; `async_connect`],
+    [`eof`, `connection_reset`, `broken_pipe` … #klein[(Asio)]], [Transport, beim Lesen, beim Schreiben oder beim Verbinden], [alle wartenden Aufrufe der Verbindung; `async_connect`],
+    [`not_enough_memory`, `io_error` #klein[(`errc`)]], [diese Seite, `session::run`: Speichermangel beim Empfangen oder Verteilen; eine Ausnahme ihres Stroms, die keine `system_error` ist (`error_code_for`)], [alle wartenden Aufrufe der Verbindung],
   ),
   caption: [Alle Fehlercodes, die ein Aufrufer sehen kann, wo sie entstehen und wen sie treffen.],
 ) <tab-fehler>
@@ -84,7 +86,7 @@ Die Beispiele stammen aus dem Test „errors and conditions can be formatted“.
     ], name: <g>, fill: hell(farbe.sitzung), width: 50mm),
     node((0, 3.3), align(center)[`pack_error` \ #klein[Fehlerobjekt `[code, text]`]], name: <pe>, fill: hell(farbe.protokoll), width: 34mm),
     node((1, 3.3), align(center)[`make_exception` \ #klein[übernimmt nur 4, 5, 6, 10, 11]], name: <me>, fill: hell(farbe.protokoll), width: 41mm),
-    node((1, 0), align(center)[`receive()`, Transport \ #klein[`protocol_error`, `message_too_large`, \ `eof`, `connection_reset` …]], name: <rx>, fill: hell(farbe.transport), width: 40mm),
+    node((1, 0), align(center)[`receive()`, `refuse`, Transport \ #klein[`protocol_error`, `message_too_large`, \ `too_many_refusals`, `eof`, `broken_pipe` …]], name: <rx>, fill: hell(farbe.transport), width: 44mm),
     node((1, 1.65), align(center)[`fail_pending_calls` \ #klein[alle wartenden Aufrufe]], name: <fp>, fill: hell(farbe.sitzung), width: 36mm),
     node((2, 0), align(center)[`call_state`, `stream_state` \ #klein[`not_connected`, `timed_out`, \ `operation_aborted`]], name: <cs>, fill: hell(farbe.client), width: 38mm),
     node((2, 1.65), align(center)[Fehler im `pending_call` \ #klein[`exception_ptr` mit `system_error`]], name: <err>, fill: hell(farbe.fehler), width: 38mm),
@@ -174,9 +176,11 @@ Der Kommentar über der Klasse begründet die Namen von Asio: Die Codes des Betr
     [`procedure_failed`], [–], [–], [–],
     [`invalid_result`], [–], [–], [–],
     [`timed_out`], [ja], [–], [`errc::timed_out`],
-    [`msgid_in_use` #klein[(nicht mehr gemeldet)]], [ja], [ja], [–],
+    [`msgid_in_use` #klein[(nicht mehr gemeldet)]], [–], [–], [–],
     [`overloaded`], [ja], [ja], [–],
     [`shutting_down`], [ja], [ja], [–],
+    [`too_many_refusals`], [ja], [–], [–],
+    [`errc::not_enough_memory`, `errc::io_error`], [–], [–], [#klein[selbst portabel]],
     [Asio: `eof`, `connection_reset`, `connection_aborted`, `connection_refused`, `broken_pipe`, `not_connected`, `shut_down`, `timed_out`, `host_unreachable`, `network_down`, `network_reset`, `network_unreachable`], [ja], [–], [#klein[Sache ihrer eigenen Kategorie]],
     [Asio: `operation_aborted`], [–], [–], [#klein[Sache ihrer eigenen Kategorie]],
   ),
@@ -185,7 +189,7 @@ Der Kommentar über der Klasse begründet die Namen von Asio: Die Codes des Betr
 
 Die Zuordnung folgt den beiden Fragen:
 
-- *`retryable`: Kann ein neuer Versuch gelingen?* Ja, wenn der Fehler am Zustand der Verbindung oder der Gegenseite lag und nicht am Aufruf selbst: keine Verbindung, Verbindung abgebrochen, keine Antwort in der Zeit, kein Platz frei, Gegenseite läuft aus. Nein, wenn derselbe Aufruf wieder scheitern würde: unbekannte Prozedur, falsche Argumente, eine Prozedur, die wirft, eine zu große Nachricht. Ein abgebrochener Aufruf (`operation_aborted`) gehört nicht dazu, denn er wurde mit Absicht abgebrochen.
+- *`retryable`: Kann ein neuer Versuch gelingen?* Ja, wenn der Fehler am Zustand der Verbindung oder der Gegenseite lag und nicht am Aufruf selbst: keine Verbindung, Verbindung abgebrochen, keine Antwort in der Zeit, kein Platz frei, Gegenseite läuft aus, Gegenseite liest ihre Ablehnungen nicht (`too_many_refusals`). Nein, wenn derselbe Aufruf wieder scheitern würde: unbekannte Prozedur, falsche Argumente, eine Prozedur, die wirft, eine zu große Nachricht. Speichermangel und eine fremde Ausnahme des Stroms gehören zu keiner Bedingung, denn sie sagen nichts darüber, ob ein neuer Versuch gelingt. Ein abgebrochener Aufruf (`operation_aborted`) gehört nicht dazu, denn er wurde mit Absicht abgebrochen.
 - *`not_executed`: Lief die Prozedur sicher nicht?* Ja, wenn der Aufruf nie gesendet wurde (`not_connected`) oder die Gegenseite ihn abwies, bevor der Handler lief (`unknown_procedure`, `invalid_arguments`, `overloaded`, `shutting_down`). Nein bei `timed_out` und bei Transportfehlern: Die Anfrage kann angekommen und ausgeführt worden sein, verloren ging nur die Antwort.
 
 Erst beide zusammen beantworten, ob `remote` einen Aufruf von sich aus erneut senden darf:
@@ -221,13 +225,23 @@ Der Unterschied zu `remote::condition`: `default_error_condition` ordnet jedem C
   beleg: [Tests „transient failures are retryable, wherever they come from“ und „errors before the procedure ran are not executed“; #ort("src/error.cpp", "    bool equivalent(const boost::system::error_code &code, int value) const noexcept override {").],
 )
 
-== Fehler ganzer Verbindungen
+== Fehler ganzer Verbindungen <kap-fehler-verbindung>
 
-Die meisten Fehler gehören zu genau einem Aufruf (@tab-fehler). Manche gehören zu keinem: Die Verbindung bricht ab, die Gegenseite schickt Unsinn, eine Nachricht ist zu groß. Jeder davon beendet die Leseschleife der Sitzung, und die gibt den Grund an alle weiter:
+Die meisten Fehler gehören zu genau einem Aufruf (@tab-fehler). Manche gehören zu keinem: Die Verbindung bricht ab, die Gegenseite schickt Unsinn, eine Nachricht ist zu groß, die Gegenseite liest ihre Ablehnungen nicht. Jeder davon beendet die Leseschleife der Sitzung, und die gibt den Grund an alle weiter:
 
-#auszug("src/session.cpp", "    } catch (const boost::system::system_error &ex) {", zeilen: 9)
+#auszug("src/session.cpp", "        // Mostly a system_error. Receiving and dispatching also allocate", davor: 1, bis: "co_return reason;", markiert: ("error_code_for(std::current_exception())", "reason = self->conn_->write_error();"))
 
-`fail_pending_calls` weckt jeden wartenden Aufruf und jeden Stream dieser Sitzung mit dem Grund; wie die Schleife sicher über die Tabelle läuft, zeigt @kap-nebenlaeufigkeit-fail. `cancel_incoming_calls` bricht die Handler ab, die für die Gegenseite laufen (@kap-sitzung-ende). Eine Ausnahme, die keine `system_error` ist, etwa Speichermangel beim Anlegen eines eingehenden Aufrufs, meldet die Sitzung als `protocol_error`.
+`fail_pending_calls` weckt jeden wartenden Aufruf und jeden Stream dieser Sitzung mit dem Grund; wie die Schleife sicher über die Tabelle läuft, zeigt @kap-nebenlaeufigkeit-fail. `cancel_incoming_calls` bricht die Handler ab, die für die Gegenseite laufen (@kap-sitzung-ende).
+
+Den Grund bestimmt zuerst die Ausnahme. Eine `system_error` bringt ihren Code mit, jede andere übersetzt `error_code_for`:
+
+#auszug("src/connection.cpp", "boost::system::error_code error_code_for(const std::exception_ptr &ex) noexcept {")
+
+Speichermangel, etwa beim Anlegen eines eingehenden Aufrufs, wird zu `errc::not_enough_memory`. Jede andere Ausnahme kann nur ein eigener Strom werfen, wenn die Sitzung beim Verteilen einen Schreibvorgang startet; sie wird zu `errc::io_error`. Bis 0.4.0 meldete die Sitzung beides als `protocol_error` und schob so der Gegenseite zu, was diese Seite traf (F37). Fehler von msgpack kommen hier nicht an: `receive()` macht aus ihnen schon `protocol_error` oder `message_too_large` (@kap-verbindung-receive). Den Weg prüft der Test „a connection that ends for an exception tells which“ mit einem Strom, dessen zweiter Schreibvorgang `bad_alloc` oder eine `std::runtime_error` wirft.
+
+Dann zählt, ob ein Schreibvorgang gescheitert ist. Scheitert einer, während die Verbindung offen ist, merkt sie sich den Fehler und schließt sich (@kap-verbindung-senden). Ein Lesen, das gerade wartet, endet daraufhin mit `operation_aborted`, nur weil die Verbindung geschlossen wurde. Dieser Code gehört zu keiner Bedingung und sähe aus wie ein Abbruch mit Absicht. Deshalb ersetzt der Fehler des Schreibens, etwa `broken_pipe`, den des Lesens. Er ist `retryable` wie jeder Abbruch der Verbindung, und ein idempotenter Aufruf wird erneut gesendet. Bis 0.4.0 scheiterten die Aufrufe hier mit `operation_aborted` (F36, Test „calls fail with the error of the write that broke their connection“).
+
+#vorsicht[Eine Ausnahme beim Starten eines Lesevorgangs erreicht dieses `catch` nicht. Asio startet die Operation, auf die `co_await` wartet, erst, wenn die Coroutine angehalten ist: in `awaitable_frame_base::resume()`, nach `coro_.resume()`, außerhalb ihres Rumpfs. Wirft der Strom dabei, etwa `bad_alloc`, verlässt die Ausnahme `run()` des `io_context`, und die Leseschleife wird nie fortgesetzt. Sie schließt die Verbindung nicht und lässt keinen wartenden Aufruf scheitern. Das ist ein offener Fund (F42, @kap-ausblick).]
 
 Seit beide Enden Sitzungen sind, gilt das auf beiden Seiten gleich: Auch ein Server, der über Peers die Gegenseite aufruft, erfährt so vom Ende der Verbindung, und seine wartenden Aufrufe scheitern mit dem Grund. Der Gegenseite melden kann die Seite, die den Fehler bemerkt, ihn aber nicht. Ohne gültige Nachricht gibt es keine Nachrichten-ID, an die eine Fehlerantwort gehen könnte; die Seite schließt die Verbindung, und die Gegenseite sieht einen Transportfehler. Schickt ein Client einem Server eine zu große Nachricht, scheitern die Aufrufe des Clients deshalb mit `eof` oder `connection_reset` (Test „servers close connections that send oversized messages“). Ist umgekehrt die Antwort zu groß, scheitern sie mit `message_too_large` (Test „clients reject oversized responses“). Betroffen ist immer nur diese eine Verbindung; alle anderen laufen weiter (Test „malformed input closes only the offending connection“).
 
@@ -246,9 +260,9 @@ Ein Stream ist ein Aufruf mit vielen Ergebnissen (@kap-streams-leser) und meldet
 
 Zwei Codes sind seit 0.4.0 neu. Beide schickt eine Seite, die eine Anfrage liest, aber nicht bearbeitet:
 
-#auszug("src/session.cpp", "void session::refuse(std::uint32_t msgid) {", zeilen: 5)
+#auszug("src/session.cpp", "void session::refuse(std::uint32_t msgid) {", markiert: ("error::too_many_refusals", "error::shutting_down", "error::overloaded"))
 
-- *`overloaded`:* Die Seite bearbeitet schon `max_in_flight` Aufrufe der Gegenseite. Normalerweise hört sie dann einfach auf zu lesen, und der Gegendruck wirkt über den Transport. Wartet sie aber selbst auf Antworten oder auf Kredit, muss sie weiterlesen, sonst verklemmten sich Rückrufe. Die Anfragen, die dabei ankommen, weist sie ab (@kap-sitzung-gegendruck). Laut Commit f02b281 hält das den Speicher begrenzt und lässt einen verschachtelten Aufruf in eine Seite am Limit scheitern, statt auf einen Platz zu warten, den sein eigener Aufrufer hält. Was die Ablehnungen selbst an Speicher belegen, zeigt @tab-speicher.
+- *`overloaded`:* Die Seite bearbeitet schon `max_in_flight` Aufrufe der Gegenseite. Normalerweise hört sie dann einfach auf zu lesen, und der Gegendruck wirkt über den Transport. Wartet sie aber selbst auf Antworten oder auf Kredit, muss sie weiterlesen, sonst verklemmten sich Rückrufe. Die Anfragen, die dabei ankommen, weist sie ab (@kap-sitzung-gegendruck). Laut Commit f02b281 hält das den Speicher begrenzt und lässt einen verschachtelten Aufruf in eine Seite am Limit scheitern, statt auf einen Platz zu warten, den sein eigener Aufrufer hält. Was die Ablehnungen selbst an Speicher belegen, zeigt @tab-speicher. Liest die Gegenseite sie nicht, schließt die Seite nach `max_queued_refusals` ungeschriebenen Ablehnungen die Verbindung, und ihre eigenen Aufrufe scheitern mit `too_many_refusals` (@kap-sitzung-ablehnungen).
 - *`shutting_down`:* Die Seite läuft aus, etwa weil der Server mit `async_stop` anhält (@kap-sitzung-auslaufen, @kap-server-stopp). Aufrufe, die schon laufen, laufen zu Ende; neue weist sie ab, auch unterhalb des Limits.
 
 Beide sind `retryable` und `not_executed`: Der Handler lief nicht. Der Aufruf darf also auch ohne `remote::idempotent` erneut gesendet werden, und ein Client mit `max_attempts` tut das von selbst, mit wachsender Wartezeit. Die Tests „calls beyond max_in_flight are refused while the connection waits for a response“ und „calls that arrive while a server stops are refused“ prüfen den Code und beide Bedingungen. Eine Benachrichtigung, die in derselben Lage ankommt, wird verworfen; es gibt keine Antwort, mit der sie sich abweisen ließe.
@@ -277,7 +291,6 @@ An einigen Stellen meldet `remote` einen Fehler absichtlich niemandem. Jede trä
 
 - *Benachrichtigungen.* `notify` meldet keine Fehler, auf dem Client so wenig wie auf einem Peer. Ohne Verbindung, nach dem Ende einer Sitzung oder auf einer Verbindung, die gerade schließt, wird eine Benachrichtigung verworfen. Auf der Gegenseite verschluckt `serve_notification` jede Ausnahme des Handlers und übergeht Namen, die sie nicht kennt. Am Limit oder beim Auslaufen verwirft `dispatch` die Benachrichtigung, und eine Benachrichtigung an eine Stream-Prozedur startet deren Handler gar nicht (Test „notifications of stream procedures do not run their handlers“). So sieht es msgpack-rpc vor: Eine Benachrichtigung hat keine Antwort, also auch keine Fehlerantwort.
 - *Nachrichten, die niemandem gehören.* Eine Antwort auf eine unbekannte Nachrichten-ID, die späte Antwort auf einen aufgegebenen Aufruf, ein `remote.cancel` oder `remote.credit` für eine schon beantwortete Anfrage, ein Element für einen Stream, den niemand mehr liest, oder eine dieser Erweiterungen mit unpassenden Parametern: All das übergeht die Sitzung, und die Verbindung läuft weiter. Erst eine Nachricht, die gar kein msgpack-rpc ist, beendet sie.
-- *Ein Fehler beim Schreiben.* `connection::written` leert die Warteschlange und schließt die Verbindung; den Code selbst gibt es nicht weiter. Die Leseschleife endet dann mit dem Fehler, den das Lesen meldet, und gibt diesen an die wartenden Aufrufe.
 - *Annehmen und Wiederverbinden.* Scheitert `async_accept`, laut Kommentar typischerweise weil dem Prozess die Dateideskriptoren ausgehen, wartet der Server 100 ms und nimmt weiter an. Ein gescheiterter Versuch, neu zu verbinden, verlängert nur die Wartezeit bis zum nächsten. Ein Stream, den `serve()` einem schon angehaltenen Server übergibt, wird geschlossen.
 - *Speichermangel, wo nichts werfen darf.* Einige Stellen laufen in `noexcept`-Funktionen und fangen deshalb das Scheitern einer Allokation. Kann `abandon_call` das `remote.cancel` nicht senden, läuft der Handler auf der Gegenseite zu Ende. Kann `grant_credit` keinen Kredit senden, versucht es das nächste genommene Element wieder. Kann der `cancellation_forwarder` den Abbruch nicht auf den Strand schicken, endet die Operation, als wäre sie nicht abgebrochen worden.
 - *Destruktoren.* `~client` und `~server` fangen alles, was `close()` oder `stop()` werfen könnten, denn ein Destruktor darf nicht werfen. Beide werfen nur, wenn sie keine Arbeit mehr einreihen können, etwa bei Speichermangel; dann schließt der `io_context` die Verbindungen, wenn er stirbt.
@@ -291,4 +304,5 @@ An einigen Stellen meldet `remote` einen Fehler absichtlich niemandem. Jede trä
   [Wie kommt der Text einer Ausnahme aus einem Handler beim Aufrufer an, und warum übernimmt `make_exception` nur fünf Codes?],
   [Welche Fehler im Programm meldet schon der Compiler, welche eine `std::logic_error`, und welche Fehler beim Einrichten kommen als `system_error`?],
   [Wo verschluckt `remote` Fehler absichtlich, und warum?],
+  [Mit welchem Grund scheitern die Aufrufe einer Verbindung, deren Schreiben scheitert, und mit welchem bei Speichermangel? Warum nicht mit `operation_aborted` und `protocol_error`?],
 )

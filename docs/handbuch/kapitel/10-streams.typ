@@ -350,7 +350,7 @@ Beim Schreiber belegt ein Stream einen Platz unter den Aufrufen in Bearbeitung. 
 
 Der Test „streams go on while the other side is at its limit of calls“ lässt den Server mit `max_in_flight = 1` einen Stream mit Fenster 1 bedienen: Der Stream ist der einzige Aufruf, den der Server bearbeitet, und jedes der fünf Elemente braucht einen eigenen Kredit.
 
-#vorsicht[Das Weiterlesen hat eine offene Kehrseite. Solange ein Stream auf Kredit wartet, pausiert der Leser auch am Limit nicht, und `refuse` lehnt jede weitere Anfrage ab (#ort("src/session.cpp", "void session::refuse(std::uint32_t msgid) {")). Die Ablehnungen liegen in der Schreib-Queue der Verbindung und belegen keinen Platz. Eine Gegenseite, die nie Kredit gewährt, weiter Anfragen schickt und selbst nichts liest, lässt diese Queue deshalb ohne Grenze wachsen. Das ist ein offener Fund, nicht behoben (@kap-sitzung-gegendruck, @kap-ausblick).]
+#vorsicht[Das Weiterlesen hat eine Kehrseite. Solange ein Stream auf Kredit wartet, pausiert der Leser auch am Limit nicht, und `refuse` lehnt jede weitere Anfrage ab (#ort("src/session.cpp", "void session::refuse(std::uint32_t msgid) {")). Die Ablehnungen liegen in der Schreib-Queue der Verbindung und belegen keinen Platz. In 0.4.0 konnte eine Gegenseite, die nie Kredit gewährt, weiter Anfragen schickt und selbst nichts liest, sie deshalb ohne Grenze auflaufen lassen (F34). Seither schließt die Sitzung die Verbindung, bevor mehr als `max_queued_refusals` ungeschrieben warten (@kap-sitzung-ablehnungen). Offen ist der umgekehrte Fall: Gewährt die Gegenseite mehr Kredit, als sie liest, wachsen die Elemente in der Queue (F41, @kap-ausblick).]
 
 == Die lesende Seite <kap-streams-leser>
 

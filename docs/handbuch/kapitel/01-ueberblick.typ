@@ -44,6 +44,7 @@
   ("buffers.h", [Listen von Puffern für das sammelnde Schreiben]),
   ("session.h", [`session`, `incoming_call` (von keinem öffentlichen Header eingebunden)]),
   ("connection.h", [`connection` (von keinem öffentlichen Header eingebunden)]),
+  ("tcp.h", [`disable_nagle` für die Sockets, die Client und Server anlegen (von keinem öffentlichen Header eingebunden)]),
 )
 
 #let quellen = (
@@ -69,7 +70,7 @@
 
 = Überblick <kap-ueberblick>
 
-Dieses Handbuch beschreibt `remote` in der Version 0.4.0 als Ganzes: welche Teile es gibt, wie sie zusammenspielen, nach welchen Algorithmen sie arbeiten und warum sie so gebaut sind. Es ist nach Themen gegliedert und zitiert den Code direkt aus dem Repository. Die Auszüge werden beim Übersetzen des Handbuchs aus den Quelldateien gelesen, die Zeilennummern stimmen also immer mit dem Stand überein, aus dem das PDF entstand. Dasselbe gilt für die Zahlen von Zeilen und Tests in diesem Kapitel.
+Dieses Handbuch beschreibt `remote` als Ganzes: welche Teile es gibt, wie sie zusammenspielen, nach welchen Algorithmen sie arbeiten und warum sie so gebaut sind. Es zeigt den Stand nach der Version 0.4.0, mit den Korrekturen, die seither auf `master` liegen und noch in keiner Version erschienen sind (F34 bis F40 in @kap-entscheidungen). Es ist nach Themen gegliedert und zitiert den Code direkt aus dem Repository. Die Auszüge werden beim Übersetzen des Handbuchs aus den Quelldateien gelesen, die Zeilennummern stimmen also immer mit dem Stand überein, aus dem das PDF entstand. Dasselbe gilt für die Zahlen von Zeilen und Tests in diesem Kapitel.
 
 Neben dem Handbuch gibt es eine geführte Tour durch den Code (`docs/tour/tour.typ`), und dieselbe Tour als CodeTour für VS Code (`.tours/remote.tour`). Sie geht die Dateien in einer festen Reihenfolge durch, Station für Station, und verweist für die Hintergründe auf die Kapitel hier. Wer den Code zum ersten Mal liest, beginnt am besten mit diesem Kapitel, macht dann die Tour und liest danach die Kapitel, die ihn interessieren.
 
@@ -197,7 +198,7 @@ remote.procedures
     [`include/remote/`], [die öffentlichen Header (@tab-ueberblick-header)],
     [`include/remote/detail/`], [die Header der Implementierung (@tab-ueberblick-detail)],
     [`src/`], [die Quelldateien der Bibliothek (@tab-ueberblick-quellen)],
-    [`tests/`], [#testdateien.len() Testdateien mit Catch2, zusammen #testdateien.map(testfaelle).sum() Testfälle in #testdateien.map(zeilenzahl).sum() Zeilen],
+    [`tests/`], [#testdateien.len() Testdateien mit Catch2, zusammen #testdateien.map(testfaelle).sum() Testfälle in #testdateien.map(zeilenzahl).sum() Zeilen; dazu `faulty_streams.h` mit Strömen, deren Operationen scheitern oder werfen],
     [`examples/kv_store/`], [der Schlüssel-Wert-Speicher: Schnittstelle, `kv_store`, Server, Client und ein Stresstest mit vielen Threads],
     [`bench/`], [`bench_calls.cpp`: Durchsatz von Aufrufen und Streams (@kap-werkzeuge-benchmark)],
     [`fuzz/`], [zwei Harnesses für libFuzzer, `seeds.py` für den Korpus, ein Wörterbuch (@kap-werkzeuge-fuzzing)],

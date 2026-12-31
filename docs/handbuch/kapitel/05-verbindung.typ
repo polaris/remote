@@ -26,8 +26,8 @@ Der Konstruktor übernimmt Strom und Strand und gibt dem Unpacker eine Referenzf
   [`TCP_NODELAY` dort setzen, wo `remote` TCP-Sockets anlegt],
   lage: [RPC-Nachrichten sind klein und warten aufeinander: Eine Seite schickt eine Anfrage und wartet auf die Antwort. Seit 0.4.0 kennt die Verbindung ihren Strom nur noch als `any_stream`.],
   optionen: [(a) Die Voreinstellung lassen. Dann hält Nagles Algorithmus kleine Segmente zurück, bis das vorige bestätigt ist, und zusammen mit verzögerten ACKs des Empfängers kostet das bis zu einige zehn Millisekunden je Austausch. (b) Die Option weiter in der Verbindung setzen. Das ginge nur mit einer Typabfrage auf `any_stream`, und an Strömen des Nutzers wäre es ein ungefragter Eingriff. (c) Die Option dort setzen, wo `remote` den Socket selbst anlegt.],
-  wahl: [(c): in `client_impl::open` nach dem Verbinden und in der Annahmeschleife des Servers. Scheitert das Setzen, ist das kein Fehler. Es passiert nur, wenn die Gegenstelle schon weg ist, und das meldet das erste Lesen ohnehin. Ströme, die der Nutzer mit `attach` oder `serve` übergibt, bleiben, wie er sie eingerichtet hat; bei einem TLS-Strom liegt es bei ihm, die Option auf dem Socket darunter zu setzen.],
-  beleg: [#ort("src/client.cpp", "void disable_nagle(boost::asio::ip::tcp::socket &socket) {"), #ort("src/server.cpp", "socket.set_option(boost::asio::ip::tcp::no_delay{true}, ignored);")],
+  wahl: [(c): in `client_impl::open` nach dem Verbinden und in der Annahmeschleife des Servers, beide mit `disable_nagle` aus `detail/tcp.h` (bis 0.4.0 stand der Code zweimal da, F38). Scheitert das Setzen, ist das kein Fehler. Es passiert nur, wenn die Gegenstelle schon weg ist, und das meldet das erste Lesen ohnehin. Ströme, die der Nutzer mit `attach` oder `serve` übergibt, bleiben, wie er sie eingerichtet hat; bei einem TLS-Strom liegt es bei ihm, die Option auf dem Socket darunter zu setzen.],
+  beleg: [#ort("include/remote/detail/tcp.h", "inline void disable_nagle(boost::asio::ip::tcp::socket &socket) {"), #ort("src/client.cpp", "disable_nagle(socket);"), #ort("src/server.cpp", "disable_nagle(socket);")],
 )
 
 == Nachrichten lesen: `receive()` <kap-verbindung-receive>
@@ -227,14 +227,16 @@ Seit 0.4.0 begrenzt außerdem `max_in_flight`, wie viele Aufrufe einer Verbindun
 
 Seit 0.4.0 bekommt die Verbindung keine fertigen Puffer mehr, sondern `outgoing_message`:
 
-#auszug("include/remote/detail/protocol.h", "/// A message to send, in two parts", bis: "};")
+#auszug("include/remote/detail/protocol.h", "struct outgoing_message {", davor: 7)
 
 msgpack-Werte begrenzen sich selbst (@kap-grundlagen-msgpack). Ein serialisierter Wert kann deshalb unverändert hinter einem Kopf stehen, im selben Puffer oder im nächsten Puffer eines Schreibvorgangs mit vielen Puffern. Die Sitzung packt für jede Nachricht nur den Kopf neu und hängt als Nutzlast an, was schon serialisiert vorliegt (@kap-protokoll-packen). Für eine Anfrage `add(1, 2)` mit der ID 7 kündigt der Kopf ein Array aus vier Elementen an und enthält die ersten drei, `94 00 07 a3 61 64 64`; das vierte Element, das Array der Argumente `92 01 02`, ist die Nutzlast, so wie `add(1, 2)` es beim Binden gepackt hat. Eine Antwort besteht aus dem Kopf `94 01 07 c0` und dem Ergebnis, wie der Handler es gepackt hat. Bis 0.3.0 wurden Kopf und Nutzlast für jede Nachricht in einen neuen Puffer kopiert.
 
 Die beiden übrigen Felder tragen etwas mit, das mit der Nachricht leben soll:
 
 - `shared_payload` folgt der Nutzlast und wird nur geteilt, nicht besessen. Ein Aufruf, der wiederholt werden darf, teilt so seine Argumente zwischen allen Versuchen; jeder Versuch bekommt nur einen neuen Kopf mit neuer ID (@kap-client-wiederholen).
-- `keep_alive` wird freigegeben, sobald die Nachricht geschrieben oder verworfen ist. Die Sitzung hängt daran den Platz eines beantworteten Aufrufs, der so erst mit dem Schreiben der Antwort frei wird (@kap-sitzung-gegendruck).
+- `keep_alive` wird freigegeben, sobald die Nachricht geschrieben oder verworfen ist. Die Sitzung hängt daran den Platz eines beantworteten Aufrufs, der so erst mit dem Schreiben der Antwort frei wird (@kap-sitzung-gegendruck), und eine Kopie des Tokens, das ihre Ablehnungen zählt (@kap-sitzung-ablehnungen).
+
+Kopf und Nutzlast beginnen leer, mit `sbuffer{0}`, das nichts anfordert. Ein `msgpack::sbuffer` mit seiner Voreinstellung reserviert 8 KiB, und die Nachricht hält ihn, bis sie geschrieben ist. Bis 0.4.0 belegte so jede Nachricht in der Queue mindestens 16 KiB, auch eine Ablehnung aus einem Kopf von wenigen Bytes ohne Nutzlast (F35). Seither legt jeder, der einen Puffer füllt, ihn in passender Größe an (@kap-protokoll-packen), und wer einen Teil weglässt, schreibt ihn gar nicht hin, also `{.header = pack_cancel(msgid)}` und nicht `.payload = {}`: Das legte einen neuen `sbuffer` mit 8 KiB an. Im Benchmark änderte das den Durchsatz nicht.
 
 === Alles auf einmal schreiben
 
@@ -277,7 +279,7 @@ Das Senden folgt einem verbreiteten Muster für Asio, einer Queue mit höchstens
 
 #auszug("src/connection.cpp", "void connection::written(const boost::system::error_code &ec) {", markiert: ("writing_.clear();",))
 
-Ist der Schreibvorgang fertig, gibt `written()` die geschriebenen Nachrichten frei. Damit enden auch ihre `keep_alive`-Token, und mit ihnen werden die Plätze beantworteter Aufrufe frei. Steht inzwischen wieder etwas in `queue_`, geht es sofort mit dem nächsten Schreibvorgang hinaus. Bei einem Fehler leert `written()` die Queue und schließt die Verbindung; die Leseschleife bemerkt das beim nächsten Lesen und beendet die Sitzung. Der Handler hält mit `shared_from_this()` die Verbindung am Leben, solange geschrieben wird.
+Ist der Schreibvorgang fertig, gibt `written()` die geschriebenen Nachrichten frei. Damit enden auch ihre `keep_alive`-Token, und mit ihnen werden die Plätze beantworteter Aufrufe frei. Steht inzwischen wieder etwas in `queue_`, geht es sofort mit dem nächsten Schreibvorgang hinaus. Bei einem Fehler leert `written()` die Queue und schließt die Verbindung. War sie bis dahin offen, merkt es sich den Fehler in `write_error_`. Ein Lesen, das gerade wartet, endet dann mit `operation_aborted`, und die Leseschleife meldet statt dessen den Fehler des Schreibens, den sie über `write_error()` erfährt (@kap-fehler-verbindung). Ein Schreibvorgang, der scheitert, weil diese Seite die Verbindung schon geschlossen hat, ist Folge, nicht Ursache, und wird nicht gemerkt. Der Handler hält mit `shared_from_this()` die Verbindung am Leben, solange geschrieben wird.
 
 Bis 0.3.0 lag die Queue in einer `std::deque`, weil das Schreiben eine Referenz auf das vordere Element hielt, während `send()` hinten anhängte. Seit das Schreiben ganze Schübe per `swap` übernimmt, hält niemand mehr eine Referenz in die Queue, und zwei Vektoren genügen. Der Tausch behält die Kapazität beider Vektoren, sodass im eingeschwungenen Zustand weder Queue noch Pufferliste Speicher anfordern.
 

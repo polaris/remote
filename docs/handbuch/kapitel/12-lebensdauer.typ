@@ -205,7 +205,7 @@ Ein Aufruf über einen Peer hält die Sitzung dagegen stark, aber nur, solange e
 
 Eine ausgehende Nachricht besteht aus zwei Puffern, die nacheinander geschrieben werden, ohne in einen Puffer kopiert zu werden (@kap-verbindung-senden):
 
-#auszug("include/remote/detail/protocol.h", "/// A message to send, in two parts", bis: "};")
+#auszug("include/remote/detail/protocol.h", "struct outgoing_message {", davor: 7)
 
 Die Nachricht bleibt in der Schreib-Queue der Verbindung, bis ihr Schreiben fertig ist; so lange leben die Puffer, auf die das sammelnde Schreiben zeigt. `shared_payload` teilen sich die Versuche eines Aufrufs, der erneut gesendet werden darf: Jeder Versuch bekommt einen neuen Kopf mit neuer Nachrichten-ID, die Argumente bleiben ein einziger Puffer (@kap-client-wiederholen). `keep_alive` trägt bei einer Antwort den Platz ihres Aufrufs. Der Handler des Schreibens fängt `shared_from_this()`, damit die Verbindung nicht stirbt, solange ein Schreiben läuft, auch wenn sonst niemand sie mehr hält. Scheitert das Schreiben, leert die Verbindung ihre Queue; mit den Nachrichten werden ihre Plätze frei.
 
@@ -287,15 +287,15 @@ Zwei Feinheiten stehen in den Kommentaren. Der Dienst sammelt die Pipes erst und
     [Zonen eingegangener Nachrichten], [Je Nachricht etwa 24 Bytes je Element plus kopierte kleine Werte; `max_elements` begrenzt, was msgpack vorab anfordert (@kap-verbindung-grenzen).],
     [Eingehende Aufrufe], [Höchstens `max_in_flight` (1024): Frame, Zone und Argumente, solange der Handler läuft, danach nur noch der Platz in der Antwort.],
     [Antworten in der Schreib-Queue], [Höchstens `max_in_flight`, denn jede hält den Platz ihres Aufrufs, bis sie geschrieben ist.],
-    [Ablehnungen mit `overloaded` oder `shutting_down`], [Unbegrenzt, solange diese Seite auf eigene Antworten oder auf Kredit wartet und das Gegenüber nicht liest.],
+    [Ablehnungen mit `overloaded` oder `shutting_down`], [Höchstens `max_queued_refusals` (65 536) ungeschrieben, je rund 130 Bytes; wer mehr erzwingen würde, verliert die Verbindung (@kap-sitzung-ablehnungen).],
     [Eigene Aufrufe und Benachrichtigungen], [So viele, wie der Nutzer startet. Benachrichtigungen haben keine Antwort und deshalb keine Schranke.],
-    [Elemente eines Streams], [Beim Leser höchstens `stream_window` (16) nicht abgeholte Elemente; beim Schreiber höchstens so viele, wie Kredit da ist (@kap-streams-kredit).],
-    [Puffer je Nachricht], [Kopf und Nutzlast sind je ein `msgpack::sbuffer`, der beim Anlegen 8 KiB reserviert (`MSGPACK_SBUFFER_INIT_SIZE` in msgpack-cxx 7.0.0), auch für einen Kopf von wenigen Bytes oder eine leere Nutzlast.],
+    [Elemente eines Streams], [Beim Leser höchstens `stream_window` (16) nicht abgeholte Elemente; beim Schreiber höchstens so viele, wie Kredit da ist (@kap-streams-kredit). Den Kredit bestimmt der Leser; gewährt er mehr, als er liest, wächst die Queue (F41).],
+    [Puffer je Nachricht], [Kopf und Nutzlast sind je ein `msgpack::sbuffer`: ein Kopf mit 32 Bytes plus Name oder Text, ein Wert mit 64 Bytes, der bei Bedarf wächst, ein ausgelassener Teil leer. Dazu kommen 80 Bytes für den Eintrag in der Queue. Bis 0.4.0 reservierte jeder Puffer die 8 KiB, die msgpack-cxx 7.0.0 voreinstellt (`MSGPACK_SBUFFER_INIT_SIZE`), auch für einen Kopf von wenigen Bytes oder eine leere Nutzlast (F35).],
   ),
   caption: [Was eine Verbindung an Speicher belegt.],
 ) <tab-speicher>
 
-Bis 0.3.0 waren eingehende Aufrufe und ihre Antworten die wichtigste offene Grenze: Ein Client, der schneller Anfragen schickte, als er Antworten las, ließ den Server ohne Schranke puffern. Seit 0.4.0 begrenzen die Plätze beides (@kap-sitzung-gegendruck). Offen bleibt eine Lücke, die aus dem Schutz vor Verklemmungen folgt: Solange diese Seite auf Antworten ihrer eigenen Aufrufe oder auf Kredit für einen Stream wartet, liest sie weiter und lehnt jeden Aufruf über der Grenze mit einer kleinen Fehlerantwort ab. Diese Ablehnungen halten keinen Platz und landen in der Schreib-Queue, auch wenn das Gegenüber nichts liest. Weil jede Nachricht zwei `sbuffer` mit je 8 KiB belegt, kostet eine Ablehnung rund 16 KiB, während die Anfrage, die sie auslöst, nur einige Bytes lang sein muss. Wie lange dieser Zustand dauern kann, hängt davon ab, wie lange die eigenen Aufrufe warten; `call_timeout` setzt in der Voreinstellung keine Grenze. Welche Grenzen sonst bleiben, beschreibt @kap-ausblick.
+Bis 0.3.0 waren eingehende Aufrufe und ihre Antworten die wichtigste offene Grenze: Ein Client, der schneller Anfragen schickte, als er Antworten las, ließ den Server ohne Schranke puffern. Seit 0.4.0 begrenzen die Plätze beides (@kap-sitzung-gegendruck). Eine Lücke blieb, die aus dem Schutz vor Verklemmungen folgt: Solange diese Seite auf Antworten ihrer eigenen Aufrufe oder auf Kredit für einen Stream wartet, liest sie weiter und lehnt jeden Aufruf über der Grenze mit einer kleinen Fehlerantwort ab. Diese Ablehnungen halten keinen Platz und landen in der Schreib-Queue, auch wenn das Gegenüber nichts liest. In 0.4.0 war ihre Zahl nicht begrenzt, und weil jede Nachricht zwei `sbuffer` mit je 8 KiB belegte, kostete eine Ablehnung rund 16 KiB, während die Anfrage, die sie auslöste, nur einige Bytes lang sein musste (F34, F35). Seither kostet eine Ablehnung rund 130 Bytes, und mehr als `max_queued_refusals` schließen die Verbindung: Das volle Budget belegt rund 8 MiB. Offen bleibt ein ähnlicher Fall bei Streams, deren Leser Kredit ohne Grenze gewährt (F41). Welche Grenzen sonst bleiben, beschreibt @kap-ausblick.
 
 #fragen(
   [Warum nehmen die Coroutinen `std::shared_ptr<…> self` per Wert, und warum darf ein asynchroner Handler trotzdem `remote::context &` per Referenz nehmen?],

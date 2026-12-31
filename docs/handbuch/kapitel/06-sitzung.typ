@@ -115,7 +115,7 @@ Die Tabelle zeigt, welches Ereignis welchen Teil des Zustands ändert. Die folge
     [Antwort kommt (`on_response`)], [Eintrag aus `calls_` entfernen, die ID ist frei; wartete der Aufruf noch: `waiting_calls_` − 1, `complete()`],
     [Aufruf aufgegeben (`end_call`)], [Eintrag behält die ID, aber `call = nullptr`; `waiting_calls_` − 1],
     [Anfrage mit Platz (`dispatch`)], [`incoming_call` belegt einen Platz: `in_flight_` + 1; Eintrag in `incoming_`],
-    [Anfrage ohne Platz], [ablehnen mit `overloaded` oder `shutting_down`; nichts wird eingetragen],
+    [Anfrage ohne Platz], [ablehnen mit `overloaded` oder `shutting_down`; nichts wird eingetragen. Warten schon `max_queued_refusals` Ablehnungen auf das Schreiben: die Verbindung beenden],
     [Handler fertig (`serve_request`)], [Eintrag aus `incoming_` entfernen; die Antwort übernimmt den Platz],
     [Antwort geschrieben], [Platz frei: `in_flight_` − 1, Leser wecken; beim Auslaufen und null: `drained_` wecken],
     [`drain()`], [`draining_ = true`, `watch_drain` starten],
@@ -130,7 +130,7 @@ Die Tabelle zeigt, welches Ereignis welchen Teil des Zustands ändert. Die folge
 
 `run` liest Nachrichten und gibt jede an `dispatch`, bis die Verbindung endet. Vor jedem Lesen fragt es `must_pause_reading()`, ob es am Limit der Aufrufe in Bearbeitung warten muss (@kap-sitzung-gegendruck); dann wartet es auf `read_gate_`. `as_tuple` macht aus dem geweckten Warten, das mit `operation_aborted` endet, einen Rückgabewert statt einer Ausnahme. Wurde die Sitzung geschlossen, während der Leser wartete, endet die Schleife mit `operation_aborted`.
 
-Jeder Fehler beendet die Schleife. Ein `system_error` bringt seinen Code mit: einen Transportfehler, `message_too_large` oder `protocol_error` aus der Verbindung. Jede andere Ausnahme, etwa `bad_alloc`, gilt als `protocol_error`. Danach räumt `run` auf und gibt den Grund zurück (@kap-sitzung-ende).
+Jeder Fehler beendet die Schleife. Ein `system_error` bringt seinen Code mit: einen Transportfehler, `message_too_large` oder `protocol_error` aus der Verbindung, `too_many_refusals` aus `refuse` (@kap-sitzung-ablehnungen). Jede andere Ausnahme übersetzt `error_code_for`, `bad_alloc` etwa in `not_enough_memory`. Ist vorher ein Schreibvorgang gescheitert, zählt dessen Fehler, denn dann endete das Lesen nur, weil die Verbindung geschlossen wurde (@kap-fehler-verbindung). Danach räumt `run` auf und gibt den Grund zurück (@kap-sitzung-ende).
 
 #auszug("src/session.cpp", "void session::dispatch(msgpack::object_handle handle) {", markiert: ("if (draining_ || in_flight_ >= max_in_flight_) {", "incoming_.try_emplace(req->msgid, call.get());"))
 
@@ -393,7 +393,7 @@ Liest der Leser am Limit weiter, kommen auch neue Aufrufe der anderen Seite an, 
 
 #auszug("src/session.cpp", "void session::refuse(std::uint32_t msgid) {", zeilen: 13)
 
-Eine Anfrage bekommt eine Fehlerantwort mit `overloaded`, nur einen Kopf ohne Nutzlast. Eine Benachrichtigung hat keine Antwort, mit der sie sich ablehnen ließe; sie wird verworfen. Die Benachrichtigungen von `remote` selbst werden immer behandelt, auch am Limit: Ein `remote.cancel` kann einen Platz freimachen, und `remote.credit` und `remote.item` gehören zu Streams, die ihren Platz schon haben (Test „streams go on while the other side is at its limit of calls“).
+Eine Anfrage bekommt eine Fehlerantwort mit `overloaded`, beim Auslaufen mit `shutting_down`, nur einen Kopf ohne Nutzlast. Wie viele solche Antworten noch ungeschrieben sein dürfen, prüft `refuse` vorher (@kap-sitzung-ablehnungen). Eine Benachrichtigung hat keine Antwort, mit der sie sich ablehnen ließe; sie wird verworfen. Die Benachrichtigungen von `remote` selbst werden immer behandelt, auch am Limit: Ein `remote.cancel` kann einen Platz freimachen, und `remote.credit` und `remote.item` gehören zu Streams, die ihren Platz schon haben (Test „streams go on while the other side is at its limit of calls“).
 
 #entscheidung(
   [Ablehnen statt Einreihen am Limit],
@@ -403,7 +403,21 @@ Eine Anfrage bekommt eine Fehlerantwort mit `overloaded`, nur einen Kopf ohne Nu
   beleg: [#ort("src/session.cpp", "void session::dispatch(msgpack::object_handle handle) {"). Test: „calls beyond max_in_flight are refused while the connection waits for a response“.],
 )
 
-#vorsicht[Auch Ablehnungen kosten Speicher: Jede steht in der Queue der Verbindung, bis sie geschrieben ist, und belegt keinen Platz. Wartet diese Seite auf eine Antwort, die nie kommt, oder liefert sie einen Stream, dessen Leser keinen Kredit nachgibt, liest sie weiter, und eine Gegenseite, die Anfragen schickt, aber nichts liest, kann diese Queue ohne Grenze wachsen lassen. Im ersten Fall begrenzt `call_timeout`, wie lange das dauert: Läuft die Frist des eigenen Aufrufs ab, zählt er nicht mehr zu `waiting_calls_`, und der Leser pausiert wieder. Im zweiten Fall hat es die Gegenseite allein in der Hand, denn sie ist der Leser des Streams und bestimmt, wann Kredit kommt. Ein Client kann so jeden Server, der Stream-Prozeduren anbietet, zum Puffern ohne Grenze bringen. Das ist ein offener Fund (@kap-ausblick).]
+=== Ablehnungen mit Budget <kap-sitzung-ablehnungen>
+
+Auch Ablehnungen kosten Speicher: Jede steht in der Queue der Verbindung, bis sie geschrieben ist, und belegt keinen Platz. Wartet diese Seite auf eine Antwort, die nie kommt, oder liefert sie einen Stream, dessen Leser keinen Kredit nachgibt, liest sie weiter. Wie viele Ablehnungen dann auflaufen, bestimmt eine Gegenseite, die Anfragen schickt, aber nichts liest. Im ersten Fall endet das spätestens mit der Frist des eigenen Aufrufs (`call_timeout`): Dann zählt er nicht mehr zu `waiting_calls_`, und der Leser pausiert wieder. Im zweiten Fall hat es die Gegenseite allein in der Hand, denn sie ist der Leser des Streams und bestimmt, wann Kredit kommt. In 0.4.0 konnte so jeder Client einen Server, der Stream-Prozeduren anbietet, zum Puffern ohne Grenze bringen (F34).
+
+Seither zählt `refuse` die Ablehnungen, die noch in der Queue stehen, und schließt die Verbindung, bevor es mehr als `max_queued_refusals` werden, voreingestellt 65 536. Einen Zähler braucht es dafür nicht. Jede Ablehnung nimmt als `keep_alive` eine Kopie von `refusal_token_` mit, einem `shared_ptr`, den die Sitzung beim Anlegen erzeugt. Die Verbindung gibt `keep_alive` frei, sobald die Nachricht geschrieben oder verworfen ist, wie den Platz einer Antwort (@kap-verbindung-senden). Die Kopien neben der der Sitzung sind also genau die Ablehnungen in der Queue: `use_count() - 1`. Zählte die Sitzung selbst, müsste die Verbindung ihr das Schreiben jeder Ablehnung melden.
+
+Ist das Budget erschöpft, wirft `refuse` eine `system_error` mit `too_many_refusals`. Sie verlässt `dispatch` und beendet die Leseschleife, die die Verbindung schließt und die Aufrufe dieser Seite mit diesem Code scheitern lässt (@kap-sitzung-ende). Die Gegenseite erfährt den Grund nicht. Ihn ihr zu schicken hätte keinen Sinn, denn sie liest ja nicht: Ihre Verbindung schließt sich, und ihre Aufrufe scheitern mit einem Transportfehler wie `eof`. Die Voreinstellung lässt Raum für die Ablehnungen mehrerer Lesevorgänge. Eine Gegenseite, die ihre Ablehnungen liest, erreicht die Grenze nicht; der Test „refusals that the other side reads do not add up“ zeigt das sogar mit einem Budget von 1.
+
+#entscheidung(
+  [Zu viele Ablehnungen schließen die Verbindung],
+  lage: [Am Limit liest diese Seite weiter, solange nur der Leser liefern kann, worauf sie wartet, und jede neue Anfrage wird zu einer Ablehnung in der Queue. Wie viele es werden, bestimmt eine Gegenseite, die nichts liest.],
+  optionen: [(a) Am Ende des Budgets doch das Lesen anhalten. Dann käme die Verklemmung aus @abb-verklemmung zurück, denn der Leser liest ja gerade, weil nur er die erwartete Antwort oder den Kredit empfangen kann. (b) Weitere Anfragen ohne Antwort verwerfen. Ihre Aufrufer warteten dann bis zu ihrer Frist, ohne Frist für immer, und ihre Nachrichten-IDs blieben so lange belegt. (c) Die ganze Schreib-Queue der Verbindung begrenzen. Das träfe auch Antworten, die schon `max_in_flight` begrenzt, und eigene Aufrufe, und verlangte für jede Art von Nachricht eine eigene Regel, was an der Grenze geschieht. (d) Die Verbindung schließen.],
+  wahl: [(d). Eine Gegenseite, die weiter Anfragen schickt, aber ihre Ablehnungen nicht liest, ist fehlerhaft oder feindlich; jede andere Wahl ließe sie diese Seite blockieren oder deren Aufrufer warten. Das Budget zählt nur, was die Gegenseite erzwingen kann, und kostet eine Seite, die liest, nichts. Eine Ablehnung belegt seit F35 nur noch rund 130 Bytes, das volle Budget also rund 8 MiB.],
+  beleg: [#ort("src/session.cpp", "void session::refuse(std::uint32_t msgid) {"), #ort("include/remote/options.h", "std::size_t max_queued_refusals = 65536;"). Tests: „a peer that does not read its refusals is disconnected“, „a peer that withholds room and reads no refusals is disconnected“, „refusals that the other side reads do not add up“.],
+)
 
 == Abbruch über die Leitung <kap-sitzung-abbruch>
 
@@ -501,10 +515,12 @@ Ist die Verbindung zu, kommt keine Antwort mehr, und jede ID ist frei. `fail_pen
     columns: (auto, 1fr),
     table.header[Grund][Wann],
     [`eof`], [Die andere Seite hat die Verbindung geschlossen.],
-    [`connection_reset`], [Die Verbindung ist abgerissen.],
+    [`connection_reset`, `broken_pipe` …], [Die Verbindung ist abgerissen, bemerkt beim Lesen oder beim Schreiben. Ein gescheiterter Schreibvorgang gibt seinen eigenen Fehler weiter (@kap-fehler-verbindung).],
     [`operation_aborted`], [Diese Seite hat geschlossen: `close()` der Sitzung, etwa durch `client::close`, `server::stop` oder eine neue Verbindung des Clients, oder eine auslaufende Sitzung ist fertig.],
     [`message_too_large`], [Eine Nachricht überschritt `max_message_size` oder `max_elements` (@kap-verbindung-grenzen).],
-    [`protocol_error`], [Die Bytes waren kein msgpack oder kein msgpack-rpc, oder eine andere Ausnahme als `system_error` beendete die Schleife.],
+    [`protocol_error`], [Die Bytes waren kein msgpack oder kein msgpack-rpc.],
+    [`too_many_refusals`], [Die andere Seite schickte Anfragen und las ihre Ablehnungen nicht (@kap-sitzung-ablehnungen).],
+    [`not_enough_memory`, `io_error`], [Dieser Seite ging der Speicher aus, oder ihr Strom warf eine Ausnahme, die keine `system_error` ist (`error_code_for`).],
   ),
   caption: [Die Gründe, die `run` zurückgibt. Wartende Aufrufe dieser Seite scheitern mit genau diesem Code.],
 ) <tab-sitzung-ende>
