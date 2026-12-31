@@ -124,6 +124,33 @@ TEST_CASE("errors are carried as code and message", "[protocol]") {
     CHECK_THAT(what_of(ex), Catch::Matchers::ContainsSubstring("no such thing"));
 }
 
+TEST_CASE("headers hold method names and texts beyond their initial size", "[protocol]") {
+    const std::string long_text(1000, 'x');
+
+    msgpack::sbuffer params;
+    msgpack::pack(params, std::tuple<>{});
+    const auto request_handle = unpack(remote::detail::pack_request(UINT32_MAX, long_text, params));
+    const message request_msg = parse_message(request_handle.get());
+    const auto &req = std::get<remote::detail::request>(request_msg);
+    CHECK(req.msgid == UINT32_MAX);
+    CHECK(req.method == long_text);
+
+    const auto error_handle = unpack(remote::detail::pack_error(UINT32_MAX, remote::error::procedure_failed, long_text));
+    const message error_msg = parse_message(error_handle.get());
+    const auto &resp = std::get<remote::detail::response>(error_msg);
+    CHECK(resp.msgid == UINT32_MAX);
+    CHECK_THAT(what_of(remote::detail::make_exception(resp.error)), Catch::Matchers::ContainsSubstring(long_text));
+}
+
+TEST_CASE("the parts that a message leaves out allocate nothing", "[protocol]") {
+    // A message holds its buffers until it has been written. A refusal is only a header.
+    const remote::detail::outgoing_message refusal{
+            .header = remote::detail::pack_error(7, remote::error::overloaded, "too many calls")};
+    CHECK(refusal.header.size() > 0);
+    CHECK(refusal.payload.data() == nullptr);
+    CHECK(refusal.shared_payload == nullptr);
+}
+
 TEST_CASE("errors from other msgpack-rpc implementations are reported as procedure_failed", "[protocol]") {
     SECTION("a plain string") {
         const auto handle = unpack(std::string{"something broke"});

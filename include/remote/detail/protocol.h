@@ -68,9 +68,13 @@ using message = std::variant<request, response, notification>;
 /// A message to send, in two parts that are written one after the other without being copied
 /// into one buffer: a header packed for this message, and a payload that was serialized before,
 /// such as the arguments of a call or the result of a procedure. The payload may be empty.
+///
+/// A part that is left out is an empty buffer, which allocates nothing. A default-constructed
+/// msgpack::sbuffer would reserve 8 KiB, which the message holds until it has been written; so
+/// do not write `.payload = {}`.
 struct outgoing_message {
-    msgpack::sbuffer header;
-    msgpack::sbuffer payload;
+    msgpack::sbuffer header{0};
+    msgpack::sbuffer payload{0};
     /// Follows the payload. Shared rather than owned, by a call that may be sent again.
     std::shared_ptr<const msgpack::sbuffer> shared_payload = nullptr;
     /// Released once the message has been written, or dropped because the connection closed.

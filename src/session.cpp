@@ -175,7 +175,7 @@ void session::refuse(std::uint32_t msgid) {
     }
     msgpack::sbuffer header = draining_ ? pack_error(msgid, error::shutting_down, "shutting down")
                                         : pack_error(msgid, error::overloaded, "too many calls");
-    conn_->send({.header = std::move(header), .payload = {}, .keep_alive = refusal_token_});
+    conn_->send({.header = std::move(header), .keep_alive = refusal_token_});
 }
 
 void session::end_in_flight() noexcept {
@@ -262,7 +262,7 @@ void session::on_item(const msgpack::object &params, msgpack::object_handle hand
         call.error = std::make_exception_ptr(
                 boost::system::system_error{error::protocol_error, "more items than credited"});
         call.complete();
-        conn_->send({.header = pack_cancel(item->msgid), .payload = {}});
+        conn_->send({.header = pack_cancel(item->msgid)});
         return;
     }
     --buffer.outstanding;
@@ -322,11 +322,11 @@ boost::asio::awaitable<void> session::serve_request(std::shared_ptr<session> sel
             response = {.header = pack_result_header(msgid), .payload = std::move(result)};
         }
     } catch (const invalid_arguments &ex) {
-        response = {.header = pack_error(msgid, error::invalid_arguments, ex.what()), .payload = {}};
+        response = {.header = pack_error(msgid, error::invalid_arguments, ex.what())};
     } catch (const std::exception &ex) {
-        response = {.header = pack_error(msgid, error::procedure_failed, ex.what()), .payload = {}};
+        response = {.header = pack_error(msgid, error::procedure_failed, ex.what())};
     } catch (...) {
-        response = {.header = pack_error(msgid, error::procedure_failed, "unknown exception"), .payload = {}};
+        response = {.header = pack_error(msgid, error::procedure_failed, "unknown exception")};
     }
     // Even a cancelled request is answered: the response frees its msgid on the other side. The
     // call stays in flight until the response has been written.
@@ -406,7 +406,7 @@ void session::grant_credit(pending_call &call) noexcept {
         return;   // the stream has ended: the other side sends no more items
     }
     try {
-        conn_->send({.header = pack_credit(call.msgid, buffer.consumed), .payload = {}});
+        conn_->send({.header = pack_credit(call.msgid, buffer.consumed)});
     } catch (...) {
         return;   // out of memory: the next item taken tries again
     }
@@ -418,7 +418,7 @@ void session::abandon_call(pending_call &call) noexcept {
     end_call(call);
     try {
         // The response still comes, and frees the message ID.
-        conn_->send({.header = pack_cancel(call.msgid), .payload = {}});
+        conn_->send({.header = pack_cancel(call.msgid)});
     } catch (...) {  // NOLINT(bugprone-empty-catch): see below
         // Sending fails only when out of memory. The handler on the other side then runs to its
         // end.

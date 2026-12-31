@@ -61,6 +61,15 @@ class stream;
 
 namespace detail {
 
+/// A buffer to serialize the arguments, the result or an item of a call into. A message holds
+/// its buffers until it has been written, and a default msgpack::sbuffer reserves 8 KiB, while
+/// most values take a few bytes. The buffer doubles as it grows, so that a larger value takes a
+/// few more steps.
+inline msgpack::sbuffer value_buffer() {
+    constexpr std::size_t initial_size = 64;
+    return msgpack::sbuffer{initial_size};
+}
+
 template<typename T>
 struct is_stream : std::false_type {};
 
@@ -171,9 +180,10 @@ public:
             , idempotent_{is_idempotent} {
     }
 
-    // msgpack::sbuffer cannot be copied, so copy its bytes.
+    // msgpack::sbuffer cannot be copied, so copy its bytes, into a buffer of their size.
     invocation(const invocation &other)
             : method_{other.method_}
+            , params_{other.params_.size()}
             , timeout_{other.timeout_}
             , idempotent_{other.idempotent_} {
         params_.write(other.params_.data(), other.params_.size());
@@ -263,7 +273,7 @@ public:
     /// Binds arguments to the procedure. The arguments are serialized right away, so they do
     /// not need to outlive the returned invocation.
     invocation<Result> operator()(const Args &... args) const {
-        msgpack::sbuffer params;
+        msgpack::sbuffer params = detail::value_buffer();
         msgpack::packer<msgpack::sbuffer> packer{params};
         packer.pack_array(sizeof...(Args));
         (packer.pack(args), ...);

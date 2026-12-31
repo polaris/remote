@@ -2,6 +2,7 @@
 
 #include <boost/system/system_error.hpp>
 
+#include <cstddef>
 #include <sstream>
 
 namespace remote::detail {
@@ -50,6 +51,13 @@ msgpack::object parse_params(const msgpack::object &obj) {
     return obj;
 }
 
+// The bytes that a header takes besides its method name or error text: an array header, the
+// message type, a message ID and a string header, and the params of remote's own
+// notifications, at most 5 bytes for each number. A header sized for them takes a small
+// allocation, where a default msgpack::sbuffer would reserve 8 KiB, which the message holds
+// until it has been written.
+constexpr std::size_t header_overhead = 32;
+
 }   // namespace
 
 message parse_message(const msgpack::object &obj) {
@@ -82,7 +90,7 @@ message parse_message(const msgpack::object &obj) {
 }
 
 msgpack::sbuffer pack_request_header(std::uint32_t msgid, std::string_view method) {
-    msgpack::sbuffer buffer;
+    msgpack::sbuffer buffer{header_overhead + method.size()};
     msgpack::packer<msgpack::sbuffer> packer{buffer};
     packer.pack_array(4);
     packer.pack(static_cast<int>(message_type::request));
@@ -141,7 +149,7 @@ msgpack::sbuffer pack_item_header(std::uint32_t msgid) {
 }
 
 msgpack::sbuffer pack_notification_header(std::string_view method) {
-    msgpack::sbuffer buffer;
+    msgpack::sbuffer buffer{header_overhead + method.size()};
     msgpack::packer<msgpack::sbuffer> packer{buffer};
     packer.pack_array(3);
     packer.pack(static_cast<int>(message_type::notification));
@@ -150,7 +158,7 @@ msgpack::sbuffer pack_notification_header(std::string_view method) {
 }
 
 msgpack::sbuffer pack_result_header(std::uint32_t msgid) {
-    msgpack::sbuffer buffer;
+    msgpack::sbuffer buffer{header_overhead};
     msgpack::packer<msgpack::sbuffer> packer{buffer};
     packer.pack_array(4);
     packer.pack(static_cast<int>(message_type::response));
@@ -178,7 +186,7 @@ msgpack::sbuffer pack_result(std::uint32_t msgid, const msgpack::sbuffer &result
 }
 
 msgpack::sbuffer pack_error(std::uint32_t msgid, error code, std::string_view text) {
-    msgpack::sbuffer buffer;
+    msgpack::sbuffer buffer{header_overhead + text.size()};
     msgpack::packer<msgpack::sbuffer> packer{buffer};
     packer.pack_array(4);
     packer.pack(static_cast<int>(message_type::response));

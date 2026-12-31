@@ -167,7 +167,7 @@ namespace detail {
 template<typename Result, typename Handler, typename Tuple>
 boost::asio::awaitable<msgpack::sbuffer> invoke(Handler *handler, context *ctx, Tuple arguments) {
     using handler_result = std::remove_cvref_t<decltype(call_handler<Result>(*handler, *ctx, std::move(arguments)))>;
-    msgpack::sbuffer packed;
+    msgpack::sbuffer packed = value_buffer();
     if constexpr (std::is_void_v<Result>) {
         if constexpr (is_awaitable<handler_result>::value) {
             co_await call_handler<Result>(*handler, *ctx, std::move(arguments));
@@ -197,7 +197,7 @@ void send_item(context *ctx, msgpack::sbuffer item);
 
 template<typename T, typename U>
 msgpack::sbuffer pack_item(const U &item) {
-    msgpack::sbuffer packed;
+    msgpack::sbuffer packed = value_buffer();
     if constexpr (std::is_same_v<U, T>) {
         msgpack::pack(packed, item);
     } else {
@@ -209,7 +209,7 @@ msgpack::sbuffer pack_item(const U &item) {
 
 // The result of a call of a stream procedure, which ends the stream.
 inline msgpack::sbuffer end_of_stream() {
-    msgpack::sbuffer packed;
+    msgpack::sbuffer packed = value_buffer();
     msgpack::pack(packed, msgpack::type::nil_t{});
     return packed;
 }
@@ -237,7 +237,7 @@ template<typename T, typename Handler, typename Tuple>
 boost::asio::awaitable<msgpack::sbuffer> invoke_stream(Handler *handler, context *ctx, Tuple arguments) {
     using handler_result = handler_result_of<stream<T>, Handler, Tuple>;
     if (ctx->is_notification()) {
-        co_return msgpack::sbuffer{};
+        co_return msgpack::sbuffer{0};   // nobody receives it
     }
     // The generator may refer to the arguments, which live in this frame until it is done.
     if constexpr (is_awaitable<handler_result>::value) {
@@ -280,7 +280,7 @@ template<typename T, typename Handler, typename Tuple>
 boost::asio::awaitable<msgpack::sbuffer> invoke_stream_on(boost::asio::any_io_executor executor, Handler *handler,
                                                           context *ctx, Tuple arguments) {
     if (ctx->is_notification()) {
-        co_return msgpack::sbuffer{};
+        co_return msgpack::sbuffer{0};   // nobody receives it
     }
     // As in invoke_on(), without the call's cancellation slot.
     const auto there =

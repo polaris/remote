@@ -96,12 +96,12 @@ bool call_state::send() noexcept {
 
 outgoing_message call_state::next_request() {
     if (!shared_params_ && retry_policy_of(request_.target).max_attempts <= 1) {
-        return {.header = {}, .payload = std::move(request_.params), .shared_payload = nullptr, .keep_alive = nullptr};
+        return {.payload = std::move(request_.params)};
     }
     if (!shared_params_) {
         shared_params_ = std::make_shared<const msgpack::sbuffer>(std::move(request_.params));
     }
-    return {.header = {}, .payload = {}, .shared_payload = shared_params_, .keep_alive = nullptr};
+    return {.shared_payload = shared_params_};
 }
 
 bool call_state::end_wait(const boost::system::error_code &ec) noexcept {
