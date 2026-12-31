@@ -32,7 +32,7 @@ namespace remote::detail {
 class session;
 
 /// A call that the other side makes, while its handler runs.
-struct incoming_call {
+struct incoming_call : std::enable_shared_from_this<incoming_call> {
     /// Takes a place among the calls in flight. For a notification, which has no msgid, pass
     /// std::nullopt.
     incoming_call(session &owner_session, msgpack::object_handle message_handle, std::string_view method_name,
@@ -71,9 +71,15 @@ struct incoming_call {
     std::shared_ptr<void> place;
 
     // For a stream: the items that the caller has room for, and a timer, used as a signal, that
-    // on_credit() cancels. The timer is created when the stream first waits for room.
+    // on_credit() cancels, and so do the stream's items once they have been written. The timer
+    // is created when the stream first waits.
     std::uint64_t credit = 0;
     std::optional<boost::asio::steady_timer> credit_signal;
+
+    // For a stream: a token that each of its items holds while it waits to be written, so that
+    // the use count tells how many wait. Once the last of them has been written, or dropped
+    // because the connection closed, the token wakes the stream. Expired while none waits.
+    std::weak_ptr<void> unwritten_items;
 };
 
 /// One connection, seen the same way from both of its ends: this side sends calls and receives
@@ -132,8 +138,12 @@ public:
     /// The call_timeout of the options.
     std::chrono::milliseconds call_timeout() const noexcept { return call_timeout_; }
 
+    /// The stream_window of the options, at least 1.
+    std::uint32_t stream_window() const noexcept { return stream_window_; }
+
     /// Waits until the caller of a stream that this side serves grants credit for more items,
-    /// or until the call is cancelled. Meanwhile, the reader does not pause, since only it can
+    /// until the connection has written the stream's items that wait, or until the call is
+    /// cancelled. While the stream has no credit, the reader does not pause, since only it can
     /// receive the credit.
     static boost::asio::awaitable<void> await_credit(std::shared_ptr<session> self, incoming_call *call);
 

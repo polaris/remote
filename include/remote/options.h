@@ -80,7 +80,11 @@ struct options {
 
     /// The number of items of a stream that this side has room for, when it reads a stream: the
     /// other side sends that many items ahead of the ones that `stream::async_next()` has
-    /// taken, and then waits until this side takes more. Zero is treated as 1.
+    /// taken, and then waits until this side takes more. When this side serves a stream, it
+    /// also bounds the items that wait to be written: once that many wait, the stream waits
+    /// until the connection has written them, whatever room the caller grants. Otherwise a
+    /// caller that grants room and reads nothing could make this side queue items without
+    /// end. Zero is treated as 1.
     std::size_t stream_window = 16;
 };
 

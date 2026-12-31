@@ -394,6 +394,40 @@ TEST_CASE("a peer that withholds room and reads no refusals is disconnected", "[
     CHECK(f.endless.destroyed);
 }
 
+TEST_CASE("a stream leaves no more of its items unwritten than its window", "[stream][backpressure]") {
+    remote::options server_options;
+    server_options.stream_window = 4;
+    fixture f{{}, server_options};
+    // The pipe holds less than an item, so the items stay queued.
+    constexpr std::size_t pipe_capacity = 16;
+    auto [raw, server_end] = remote::make_pipe(f.io.get_executor(), pipe_capacity);
+    f.server.serve(std::move(server_end));
+
+    // A caller that grants room for a thousand items, and reads none of them.
+    msgpack::sbuffer messages;
+    msgpack::pack(messages, std::tuple{0, 1, std::string{"endless"}, std::tuple{}});
+    msgpack::pack(messages, std::tuple{2, std::string{"remote.credit"}, std::tuple{1, 1000}});
+    asio::co_spawn(
+            f.io,
+            [&]() -> asio::awaitable<void> {
+                co_await asio::async_write(raw, asio::buffer(messages.data(), messages.size()),
+                                           asio::as_tuple(asio::use_awaitable));
+            },
+            asio::detached);
+    f.settle();
+
+    // The server's window, and one more that waits for the items to be written.
+    CHECK(f.endless.produced == 5);
+}
+
+TEST_CASE("a stream whose items fill its window goes on once they are written", "[stream]") {
+    remote::options server_options;
+    server_options.stream_window = 1;
+    fixture f{{}, server_options};
+    // The client has room for more, but each item waits until the one before it was written.
+    CHECK(f.run(read_all(f.client.open(api::count(100)))) == iota(100));
+}
+
 TEST_CASE("a stream window of zero counts as one", "[stream]") {
     remote::options options;
     options.stream_window = 0;

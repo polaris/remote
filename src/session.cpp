@@ -479,12 +479,21 @@ boost::asio::awaitable<void> session::await_credit(std::shared_ptr<session> self
     if (!call->credit_signal) {
         call->credit_signal.emplace(self->get_executor(), std::chrono::steady_clock::time_point::max());
     }
-    ++self->credit_waiters_;
-    const boost::scope::scope_exit done{[&self] { --self->credit_waiters_; }};
-    // A reader that paused at the limit of calls in flight must go on: only it can receive the
-    // credit.
-    self->wake_reader();
-    // A cancellation ends the wait, and so does on_credit().
+    // A reader that paused at the limit of calls in flight must go on while the stream waits for
+    // credit: only it can receive the credit. The writes that the stream may wait for instead
+    // complete without it.
+    const bool for_credit = call->credit == 0;
+    if (for_credit) {
+        ++self->credit_waiters_;
+        self->wake_reader();
+    }
+    const boost::scope::scope_exit done{[&self, for_credit] {
+        if (for_credit) {
+            --self->credit_waiters_;
+        }
+    }};
+    // A cancellation ends the wait, and so do on_credit() and the stream's items once they have
+    // been written.
     co_await call->credit_signal->async_wait(boost::asio::as_tuple(boost::asio::deferred));
 }
 
@@ -507,12 +516,17 @@ boost::asio::awaitable<void> wait_for_credit(context *ctx) {
         if (call.cancelled) {
             throw boost::system::system_error{boost::asio::error::operation_aborted};
         }
-        if (call.credit > 0) {
-            break;
-        }
         std::shared_ptr<session> owner = call.owner.lock();
         if (!owner) {
             throw boost::system::system_error{boost::asio::error::operation_aborted};
+        }
+        // The caller's room alone is not enough: a caller that grants room and reads nothing
+        // would make the connection queue items without end. So the items that wait to be
+        // written must leave room in this side's own window, too. Only the last of them wakes
+        // the stream, so once they fill the window, it waits until all have been written.
+        const auto unwritten = static_cast<std::size_t>(call.unwritten_items.use_count());
+        if (call.credit > 0 && unwritten < owner->stream_window()) {
+            break;
         }
         co_await session::await_credit(std::move(owner), &call);
     }
@@ -520,10 +534,27 @@ boost::asio::awaitable<void> wait_for_credit(context *ctx) {
 }
 
 void send_item(context *ctx, msgpack::sbuffer item) {
-    const incoming_call &call = incoming_call::of(*ctx);
-    if (const auto owner = call.owner.lock()) {
-        owner->notify({.header = pack_item_header(call.msgid), .payload = std::move(item)});
+    incoming_call &call = incoming_call::of(*ctx);
+    const auto owner = call.owner.lock();
+    if (!owner) {
+        return;
     }
+    std::shared_ptr<void> unwritten = call.unwritten_items.lock();
+    // The token owns nothing, so its pointer is null even while items hold it: the use count
+    // tells whether it lives.
+    if (unwritten.use_count() == 0) {
+        // The first item to wait since the ones before were written. The connection releases
+        // its messages on the strand, so the token wakes the stream there.
+        unwritten = std::shared_ptr<void>{nullptr, [weak_call = call.weak_from_this()](const void * /*unused*/) noexcept {
+            if (const auto waiting = weak_call.lock(); waiting && waiting->credit_signal) {
+                wake(*waiting->credit_signal);
+            }
+        }};
+        call.unwritten_items = unwritten;
+    }
+    owner->notify({.header = pack_item_header(call.msgid),
+                   .payload = std::move(item),
+                   .keep_alive = std::move(unwritten)});
 }
 
 }   // namespace remote::detail

@@ -187,12 +187,14 @@ boost::asio::awaitable<msgpack::sbuffer> invoke(Handler *handler, context *ctx, 
     co_return packed;
 }
 
-/// For a call of a stream procedure: waits until the caller has room for another item, and takes
-/// that room. Throws boost::system::system_error with boost::asio::error::operation_aborted once
-/// the call is cancelled. Defined with the session.
+/// For a call of a stream procedure: waits until the caller has room for another item, and the
+/// items that wait to be written leave room in the stream window of this side, and takes the
+/// caller's room. Throws boost::system::system_error with boost::asio::error::operation_aborted
+/// once the call is cancelled. Defined with the session.
 boost::asio::awaitable<void> wait_for_credit(context *ctx);
 
-/// For a call of a stream procedure: sends an item, serialized.
+/// For a call of a stream procedure: sends an item, serialized. The item counts as waiting to
+/// be written until the connection has written it.
 void send_item(context *ctx, msgpack::sbuffer item);
 
 template<typename T, typename U>
@@ -214,9 +216,9 @@ inline msgpack::sbuffer end_of_stream() {
     return packed;
 }
 
-// Sends each item that the generator yields, as soon as the caller has room for it. The
-// generator produces an item before the stream waits for room, so that the stream ends, or
-// fails, as soon as it can.
+// Sends each item that the generator yields, as soon as wait_for_credit() lets it. The
+// generator produces an item before the stream waits, so that the stream ends, or fails, as
+// soon as it can.
 template<typename T, typename U>
 boost::asio::awaitable<msgpack::sbuffer> send_items(context *ctx, generator<U> items) {
     for (;;) {

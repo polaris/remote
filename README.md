@@ -247,7 +247,7 @@ while (std::optional<int> n = co_await numbers.async_next()) {
 }
 ```
 
-The reader sets the pace. The other side sends up to `remote::options::stream_window` items ahead of those that `async_next` has taken, 16 by default, and then waits until the reader takes more. The generator runs only when an item is due, at most one item ahead of that. So a fast producer cannot flood a slow reader, and neither side buffers more than the window.
+The reader sets the pace. The other side sends up to `remote::options::stream_window` items ahead of those that `async_next` has taken, 16 by default, and then waits until the reader takes more. The generator runs only when an item is due, at most one item ahead of that. The side that serves the stream also waits while as many of its items as its own `stream_window` wait to be written, whatever room the reader grants. So a fast producer cannot flood a slow reader, and neither side buffers more than its window.
 
 - **Failures.** An exception that the generator throws fails the stream with `procedure_failed`, once the reader has taken the items before it. Errors such as `unknown_procedure`, or `not_connected` for a client without a connection, are reported by the first `async_next`. An item that does not convert to `T` fails its `async_next` with `invalid_result`; the stream goes on.
 - **Giving up.** Closing or destroying a stream that has not ended cancels it on the other side, which destroys the generator where it waits, and with it the generator's local variables. A cancelled `async_next` only ends that wait, and the stream goes on. It supports terminal, partial and total cancellation, since it takes no item when cancelled.
