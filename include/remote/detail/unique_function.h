@@ -39,7 +39,7 @@ public:
     template<typename F>
         requires(!std::same_as<std::remove_cvref_t<F>, unique_function>)
                 && std::is_invocable_r_v<R, std::decay_t<F> &, Args...>
-    unique_function(F &&f) {   // NOLINT(google-explicit-constructor, hicpp-explicit-conversions): like std::function
+    unique_function(F &&f) {   // implicit, like the constructor of std::function
         using T = std::decay_t<F>;
         if constexpr (stored_inline<T>) {
             ::new (storage()) T(std::forward<F>(f));

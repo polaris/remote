@@ -477,7 +477,7 @@ struct counting_allocator {
     }
 
     template<typename U>
-    counting_allocator(const counting_allocator<U> &other) noexcept  // NOLINT(google-explicit-constructor)
+    counting_allocator(const counting_allocator<U> &other) noexcept  // implicit, like that of std::allocator
             : counts{other.counts} {
     }
 
