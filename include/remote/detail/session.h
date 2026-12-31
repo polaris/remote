@@ -161,7 +161,9 @@ private:
     void start(std::shared_ptr<incoming_call> call);
 
     /// Answers a request that finds no place among the calls in flight: with
-    /// error::shutting_down while the session drains, otherwise with error::overloaded.
+    /// error::shutting_down while the session drains, otherwise with error::overloaded. Throws
+    /// boost::system::system_error with error::too_many_refusals instead if max_queued_refusals
+    /// refusals already wait to be written: the other side sends calls, but does not read.
     void refuse(std::uint32_t msgid);
 
     /// Waits until no call is in flight anymore, then lets the connection close.
@@ -204,7 +206,12 @@ private:
     const std::shared_ptr<const handler_table> handlers_;
     const std::chrono::milliseconds call_timeout_;
     const std::size_t max_in_flight_;
+    const std::size_t max_queued_refusals_;
     const std::uint32_t stream_window_;
+
+    // Each refusal holds a copy until it has been written, or dropped because the connection
+    // closed, so the copies besides this one count the refusals in the connection's queue.
+    const std::shared_ptr<void> refusal_token_;
 
     // A call or stream that this side made, by message ID.
     struct outgoing_call {

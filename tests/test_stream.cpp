@@ -9,6 +9,7 @@
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
+#include <boost/asio/detached.hpp>
 #include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
@@ -339,6 +340,58 @@ TEST_CASE("streams go on while the other side is at its limit of calls", "[strea
     // The stream is the one call that the server handles. It still reads the room that the
     // client grants for each item.
     CHECK(f.run(read_all(f.client.open(api::count(5)))) == iota(5));
+}
+
+TEST_CASE("refusals that the other side reads do not add up", "[stream][backpressure]") {
+    remote::options client_options;
+    client_options.stream_window = 1;
+    remote::options server_options;
+    server_options.max_in_flight = 1;
+    server_options.max_queued_refusals = 1;
+    fixture f{client_options, server_options};
+    // The stream waits for room, so the server reads on at its limit, and refuses the calls
+    // behind it. Each refusal is read before the next call is made.
+    auto numbers = f.client.open(api::endless());
+    f.settle();
+    for (int i = 0; i < 3; ++i) {
+        CHECK(f.run(error_code_of(f.client.async_call(api::add(1, 2), asio::use_awaitable))) == remote::error::overloaded);
+    }
+    // The connection is still open.
+    CHECK(f.run(numbers.async_next(asio::use_awaitable)) == 0);
+}
+
+TEST_CASE("a peer that withholds room and reads no refusals is disconnected", "[stream][backpressure]") {
+    remote::options server_options;
+    server_options.max_in_flight = 1;
+    server_options.max_queued_refusals = 4;
+    fixture f{{}, server_options};
+    // The pipe holds less than a refusal, so the refusals stay queued.
+    constexpr std::size_t pipe_capacity = 16;
+    auto [raw, server_end] = remote::make_pipe(f.io.get_executor(), pipe_capacity);
+    f.server.serve(std::move(server_end));
+
+    // A stream without room keeps the server reading at its limit, and the calls behind it are
+    // refused. Nobody reads the refusals.
+    msgpack::sbuffer messages;
+    msgpack::pack(messages, std::tuple{0, 1, std::string{"endless"}, std::tuple{}});
+    for (int msgid = 2; msgid < 12; ++msgid) {
+        msgpack::pack(messages, std::tuple{0, msgid, std::string{"add"}, std::tuple{1, 2}});
+    }
+    std::optional<boost::system::error_code> written;
+    asio::co_spawn(
+            f.io,
+            [&]() -> asio::awaitable<void> {
+                const auto [ec, n] = co_await asio::async_write(raw, asio::buffer(messages.data(), messages.size()),
+                                                                asio::as_tuple(asio::use_awaitable));
+                written = ec;
+            },
+            asio::detached);
+    f.settle();
+
+    // The server closed the connection before it had read all calls, and ended the stream.
+    CHECK(written == asio::error::broken_pipe);
+    CHECK(f.endless.produced == 1);
+    CHECK(f.endless.destroyed);
 }
 
 TEST_CASE("a stream window of zero counts as one", "[stream]") {

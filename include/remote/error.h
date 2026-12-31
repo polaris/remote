@@ -28,6 +28,7 @@ enum class error {
     msgid_in_use = 9,       ///< No longer reported: calls skip message ids that are still in use.
     overloaded = 10,        ///< The other side was handling too many calls, and refused this one.
     shutting_down = 11,     ///< The other side is stopping, and refused this call.
+    too_many_refusals = 12, ///< The other side did not read the refusals of its calls.
 };
 
 /// Groups of errors that call for the same reaction, wherever the error came from: from remote,

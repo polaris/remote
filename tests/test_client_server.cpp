@@ -1357,6 +1357,60 @@ TEST_CASE("a peer that does not read its responses stops the connection from rea
     CHECK(written);
 }
 
+namespace {
+
+// Calls the client back, as greet does, and records how the call ends.
+asio::awaitable<std::string> call_back_recording(remote::peer caller,
+                                                 std::optional<boost::system::error_code> *outcome) {
+    *outcome = co_await error_code_of(caller.async_call(api::client_name(), asio::use_awaitable));
+    co_return std::string{};
+}
+
+}   // namespace
+
+TEST_CASE("a peer that does not read its refusals is disconnected", "[server][backpressure][bidi]") {
+    asio::io_context io;
+    constexpr std::uint32_t max_queued_refusals = 4;
+    remote::server server{io.get_executor(),
+                          remote::options{.max_in_flight = 1, .max_queued_refusals = max_queued_refusals}};
+    // The handler calls the other side back, so the server reads on at its limit, and refuses the
+    // calls behind greet. The other side neither answers nor reads.
+    std::optional<boost::system::error_code> callback_outcome;
+    server.add_procedure(api::greet, [&callback_outcome](remote::context &ctx) {
+        return call_back_recording(ctx.peer(), &callback_outcome);
+    });
+    server.start();
+    // The pipe holds less than a refusal, so the refusals stay queued.
+    constexpr std::size_t pipe_capacity = 16;
+    auto [ours, theirs] = remote::make_pipe(io.get_executor(), pipe_capacity);
+    server.serve(std::move(theirs));
+
+    msgpack::sbuffer requests;
+    const auto add_request = [&requests](std::uint32_t msgid, const auto &call) {
+        const msgpack::sbuffer request = remote::detail::pack_request(msgid, call.method(), call.params());
+        requests.write(request.data(), request.size());
+    };
+    add_request(0, api::greet());
+    for (std::uint32_t msgid = 1; msgid <= 2 * max_queued_refusals; ++msgid) {
+        add_request(msgid, api::record(static_cast<int>(msgid)));
+    }
+    std::optional<boost::system::error_code> write_outcome;
+    asio::co_spawn(
+            io,
+            [&]() -> asio::awaitable<void> {
+                const auto [ec, n] = co_await asio::async_write(ours, asio::buffer(requests.data(), requests.size()),
+                                                                asio::as_tuple(asio::use_awaitable));
+                write_outcome = ec;
+            },
+            asio::detached);
+    run_until(io, [&] { return callback_outcome.has_value() && write_outcome.has_value(); });
+
+    // The server closed the connection when it would have held more refusals than allowed, before
+    // it had read all requests. Its own call on the connection fails with too_many_refusals.
+    CHECK(callback_outcome == remote::error::too_many_refusals);
+    CHECK(write_outcome == asio::error::broken_pipe);
+}
+
 TEST_CASE_METHOD(fixture, "stopping a server gracefully lets the calls in flight finish", "[server][stop]") {
     connect();
     std::optional<int> result;

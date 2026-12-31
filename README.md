@@ -319,6 +319,7 @@ Failures are thrown as `boost::system::system_error`. The error code tells you w
 | `remote::error::msgid_in_use` | No longer reported: calls skip message IDs that are still in use. |
 | `remote::error::overloaded` | The other side was handling `max_in_flight` calls and refused this one without running it. See [Backpressure](#backpressure). |
 | `remote::error::shutting_down` | The server is stopping gracefully and refused this call without running it. See [Stopping a server](#stopping-a-server). |
+| `remote::error::too_many_refusals` | This side closed the connection: the other side kept sending calls beyond `max_in_flight` without reading the refusals. See [Backpressure](#backpressure). |
 | `boost::asio::error::*` | Transport errors, and `operation_aborted` for cancelled calls. |
 
 Errors that call for the same reaction belong to the same condition, whether they come from remote or from the operating system:
@@ -387,7 +388,7 @@ A stream counts as one call until its end has been written. While its generator 
 
 Refusing these calls instead of queueing them bounds the memory that calls take, and keeps calls in both directions free of deadlocks: a handler on the other side that calls back into this side at its limit fails, rather than waiting for a place that its own caller holds.
 
-The refusals are small, but they are buffered like any other message. A peer that never answers this side's call, and never reads, could keep this side refusing and buffering. When you call peers you do not trust, set a `call_timeout`: once this side gives up waiting, it stops reading at the limit again.
+The refusals are small, but they wait in the connection's queue until they have been written, and they hold no place. A peer that sends calls without reading could make that queue grow without end. So a connection holds at most `remote::options::max_queued_refusals` refusals, 65,536 by default. A connection that would have to queue one more is closed. Neither pausing the reader nor leaving the request unanswered would work: the reader must go on for the reasons above, and an unanswered caller would wait forever. The calls that this side made on the connection fail with `remote::error::too_many_refusals`, and the other side's calls with a transport error. A peer that reads its refusals does not come near the limit.
 
 ## Wire protocol
 

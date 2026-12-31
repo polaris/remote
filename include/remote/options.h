@@ -66,6 +66,18 @@ struct options {
     /// as 1.
     std::size_t max_in_flight = 1024;
 
+    /// The number of refusals, as `max_in_flight` describes them, that one connection holds
+    /// until they have been written. A refusal takes no place among the calls in flight, so
+    /// without this limit the other side could make this side buffer refusals without end, by
+    /// sending calls and reading nothing. A connection that would have to hold more is closed:
+    /// the reader cannot stop, for the reasons that make it read on, and a request left
+    /// unanswered would keep its caller waiting. The calls that this side made on the
+    /// connection fail with `error::too_many_refusals`. The other side is not told why: its
+    /// connection closes, and its calls fail with a transport error such as
+    /// `boost::asio::error::eof`. The default leaves room for the refusals of several reads,
+    /// so a side that reads its refusals does not reach it. Zero is treated as 1.
+    std::size_t max_queued_refusals = 65536;
+
     /// The number of items of a stream that this side has room for, when it reads a stream: the
     /// other side sends that many items ahead of the ones that `stream::async_next()` has
     /// taken, and then waits until this side takes more. Zero is treated as 1.

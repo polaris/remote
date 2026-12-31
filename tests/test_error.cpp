@@ -42,6 +42,7 @@ TEST_CASE("transient failures are retryable, wherever they come from", "[error]"
     CHECK(boost::system::error_code{error::timed_out} == condition::retryable);
     CHECK(boost::system::error_code{error::overloaded} == condition::retryable);
     CHECK(boost::system::error_code{error::shutting_down} == condition::retryable);
+    CHECK(boost::system::error_code{error::too_many_refusals} == condition::retryable);
     // From the operating system, which uses different codes on each platform:
     CHECK(boost::system::error_code{asio_error::eof} == condition::retryable);
     CHECK(boost::system::error_code{asio_error::connection_reset} == condition::retryable);
@@ -69,5 +70,6 @@ TEST_CASE("errors before the procedure ran are not executed", "[error]") {
     // The procedure ran and threw, or ran and its response was lost.
     CHECK(boost::system::error_code{error::procedure_failed} != condition::not_executed);
     CHECK(boost::system::error_code{error::timed_out} != condition::not_executed);
+    CHECK(boost::system::error_code{error::too_many_refusals} != condition::not_executed);
     CHECK(boost::system::error_code{boost::asio::error::connection_reset} != condition::not_executed);
 }

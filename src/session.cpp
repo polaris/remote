@@ -69,7 +69,9 @@ session::session(boost::asio::any_io_executor strand, any_stream stream, std::sh
         , handlers_{std::move(handlers)}
         , call_timeout_{opts.call_timeout}
         , max_in_flight_{std::max(opts.max_in_flight, std::size_t{1})}
+        , max_queued_refusals_{std::max(opts.max_queued_refusals, std::size_t{1})}
         , stream_window_{static_cast<std::uint32_t>(std::clamp<std::size_t>(opts.stream_window, 1, UINT32_MAX))}
+        , refusal_token_{std::make_shared<char>()}
         , read_gate_{get_executor(), std::chrono::steady_clock::time_point::max()}
         , drained_{get_executor(), std::chrono::steady_clock::time_point::max()} {
 }
@@ -163,9 +165,17 @@ void session::start(std::shared_ptr<incoming_call> call) {
 }
 
 void session::refuse(std::uint32_t msgid) {
+    // A refusal takes no place, so it is counted until it has been written. Too many of them
+    // mean that the other side sends calls without reading. Then the reader cannot pause, for
+    // the reasons that keep it reading at the limit, and a request left unanswered would keep
+    // its caller waiting and its message ID taken: the connection ends.
+    const auto queued = static_cast<std::size_t>(refusal_token_.use_count() - 1);
+    if (queued >= max_queued_refusals_) {
+        throw boost::system::system_error{error::too_many_refusals};
+    }
     msgpack::sbuffer header = draining_ ? pack_error(msgid, error::shutting_down, "shutting down")
                                         : pack_error(msgid, error::overloaded, "too many calls");
-    conn_->send({.header = std::move(header), .payload = {}});
+    conn_->send({.header = std::move(header), .payload = {}, .keep_alive = refusal_token_});
 }
 
 void session::end_in_flight() noexcept {

@@ -41,6 +41,8 @@ public:
                 return "overloaded";
             case error::shutting_down:
                 return "shutting down";
+            case error::too_many_refusals:
+                return "too many refusals";
         }
         return "unknown error";
     }
@@ -92,7 +94,8 @@ public:
         switch (static_cast<condition>(value)) {
             case condition::retryable:
                 return is_one_of(code, {error::not_connected, error::timed_out, error::msgid_in_use,
-                                        error::overloaded, error::shutting_down, asio_error::eof, asio_error::connection_reset,
+                                        error::overloaded, error::shutting_down, error::too_many_refusals,
+                                        asio_error::eof, asio_error::connection_reset,
                                         asio_error::connection_aborted, asio_error::connection_refused,
                                         asio_error::broken_pipe, asio_error::not_connected,
                                         asio_error::shut_down, asio_error::timed_out,
