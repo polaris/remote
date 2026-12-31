@@ -258,7 +258,9 @@ TEST_CASE("clients and servers talk over Unix domain sockets", "[transport]") {
     add_procedures(server);
     server.start();
 
-    protocol::acceptor acceptor{io, protocol::endpoint{path.string()}};
+    // Without reuse_address, which the constructor sets by default: with it, bind fails on
+    // Windows (WSAEOPNOTSUPP). A Unix domain socket bound to a path has no use for it anyway.
+    protocol::acceptor acceptor{io, protocol::endpoint{path.string()}, /*reuse_addr=*/false};
     acceptor.async_accept([&server](const boost::system::error_code &ec, protocol::socket socket) {
         if (!ec) {
             server.serve(std::move(socket));
