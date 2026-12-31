@@ -31,8 +31,9 @@ class server_impl;
 /// given to serve().
 ///
 /// Register all procedures, then call start(). Each connection is served on its own strand, so
-/// handlers for one connection never run concurrently. Handlers for different connections may
-/// run concurrently if the io_context is run by more than one thread.
+/// handlers for one connection never run concurrently, except synchronous handlers registered
+/// with an executor, which run there. Handlers for different connections may run concurrently
+/// if the io_context is run by more than one thread.
 class server {
 public:
     using executor_type = boost::asio::any_io_executor;

@@ -17,10 +17,10 @@ namespace remote {
 /// `overloaded` and `shutting_down` are part of the wire format: they are sent in the error
 /// object of a response.
 enum class error {
-    not_connected = 1,      ///< The client has no open connection.
+    not_connected = 1,      ///< There is no open connection to send the call on.
     protocol_error = 2,     ///< The peer sent a message that is not valid msgpack-rpc.
     message_too_large = 3,  ///< An incoming message exceeds the configured size limit.
-    unknown_procedure = 4,  ///< The server has no procedure with the requested name.
+    unknown_procedure = 4,  ///< The other side has no procedure with the requested name.
     invalid_arguments = 5,  ///< The arguments do not match the procedure's signature.
     procedure_failed = 6,   ///< The procedure threw an exception.
     invalid_result = 7,     ///< The result cannot be converted to the declared result type.

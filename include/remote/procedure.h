@@ -158,7 +158,8 @@ template<typename T>
 concept procedure_result = std::is_void_v<T> || owning_value<T>
                            || (detail::is_stream<T>::value && owning_value<typename detail::stream_value<T>::type>);
 
-/// A call of a procedure with its arguments bound and serialized, ready to be sent by a client.
+/// A call of a procedure with its arguments bound and serialized, ready to be sent by a client
+/// or a peer.
 template<typename Result>
 class invocation {
 public:

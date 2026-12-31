@@ -8,10 +8,10 @@ namespace remote {
 
 /// Settings shared by clients and servers.
 ///
-/// A connection whose peer sends a message beyond `max_message_size` or `max_elements` is
-/// closed. On a client, the calls pending on it fail with `error::message_too_large`. A server
-/// cannot report the error: it closes the connection, and the client's calls fail with a
-/// transport error such as `boost::asio::error::eof`.
+/// A connection on which the other side sends a message beyond `max_message_size` or
+/// `max_elements` is closed. The calls that this side made on it, from a client or through a
+/// peer, fail with `error::message_too_large`. The other side is not told why: its connection
+/// closes, and its calls fail with a transport error such as `boost::asio::error::eof`.
 struct options {
     /// The size of a message in bytes.
     std::size_t max_message_size = std::size_t{64} * 1024 * 1024;

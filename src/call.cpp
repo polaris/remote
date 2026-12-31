@@ -180,9 +180,9 @@ client_impl *call_state::client() const noexcept {
 }
 
 void call_state::cancel() noexcept {
-    // Before the call starts, no cancellation can arrive: the operation posts the step that
-    // starts it to the strand before anybody can emit a cancellation, and the strand runs what
-    // is posted to it in order.
+    // Before the call starts, no cancellation can arrive: the operation dispatches the step that
+    // starts it to the strand before anybody can emit a cancellation, and cancellations are
+    // posted to the strand, which runs them after that step.
     abort();
     cancel_done();
 }

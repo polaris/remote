@@ -17,10 +17,11 @@
 #include <type_traits>
 #include <utility>
 
-// The building blocks of an operation that runs on two executors: the strand of a connection,
-// where it does its work and waits, and the completion handler's associated executor, where it
-// starts, takes its outcome and calls the handler. async_call() and stream::async_next() are
-// built from them.
+// The building blocks of an operation that runs in three places: where it is initiated, which
+// starts it; the strand of a connection, where it does its work and waits; and the completion
+// handler's associated executor, where it takes its outcome and calls the handler. For a
+// coroutine that co_awaits the operation, the first and the last are the coroutine's executor.
+// async_call() and stream::async_next() are built from them.
 
 namespace remote::detail {
 
@@ -138,8 +139,9 @@ state_ptr<State> make_state(const Allocator &allocator, const Executor &executor
 }
 
 /// The handler for a step of the operation that runs on the strand. It carries the operation
-/// along without calling it: only the completion handler's executor may run the operation,
-/// since running it clears its cancellation slot, which a cancellation may use meanwhile.
+/// along without calling it: once the operation has started, only the completion handler's
+/// executor may run it, since running it clears its cancellation slot, which a cancellation may
+/// use meanwhile.
 ///
 /// Its associated executor is the strand, and its associated allocator the completion
 /// handler's, so that Asio allocates the operations it waits for with that allocator. It has
@@ -244,8 +246,8 @@ private:
     State *state_;
 };
 
-/// Handler's executor: starts the operation. Puts a cancellation_forwarder into its slot, if it
-/// has one, and runs begin_step on the strand.
+/// Where the operation is initiated: starts it. Puts a cancellation_forwarder into its slot, if
+/// it has one, and runs begin_step on the strand.
 template<typename Self, typename State>
 void start_on_strand(Self &self, State &state) {
     auto slot = self.get_cancellation_state().slot();

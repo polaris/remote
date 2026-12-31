@@ -181,9 +181,11 @@ struct call_signature_of<void> {
 template<typename Result>
 using call_signature = call_signature_of<Result>::type;
 
-/// The implementation of the operation that async_call() composes. It runs on the completion
-/// handler's associated executor: first when the call starts, and again when it has ended.
-/// Everything in between happens on the strand, in the steps of strand_op.h.
+/// The implementation of the operation that async_call() composes. It runs where the call is
+/// initiated, to start it: inside async_call() on the caller's thread, or, for a coroutine that
+/// co_awaits the call, on the coroutine's executor. Once the call has ended, it runs again, on
+/// the completion handler's associated executor. Everything in between happens on the strand,
+/// in the steps of strand_op.h.
 template<typename Result>
 class call_op {
 public:
