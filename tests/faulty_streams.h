@@ -54,6 +54,7 @@ class throwing_writes {
 public:
     using executor_type = remote::pipe_stream::executor_type;
 
+    // NOLINTNEXTLINE(modernize-pass-by-value): libc++'s exception_ptr has no move constructor to use
     throwing_writes(remote::pipe_stream end, int good_writes, const std::exception_ptr &exception,
                     bool takes_handler = false)
             : end_{std::move(end)}
@@ -96,6 +97,7 @@ class throwing_reads {
 public:
     using executor_type = remote::pipe_stream::executor_type;
 
+    // NOLINTNEXTLINE(modernize-pass-by-value): libc++'s exception_ptr has no move constructor to use
     throwing_reads(remote::pipe_stream end, int good_reads, const std::exception_ptr &exception)
             : end_{std::move(end)}
             , good_reads_{good_reads}
