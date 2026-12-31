@@ -144,21 +144,22 @@ bool next_state::begin() noexcept {
     return true;
 }
 
-void next_state::end_wait(const boost::system::error_code &ec) noexcept {
+bool next_state::end_wait(const boost::system::error_code &ec) noexcept {
     stream_state &stream = *stream_;
     waiting_ = false;
     stream.end_wait();
     if (stream.poll(next_)) {
-        return;   // an item came, or the end, even if a cancellation came as well
+        return false;   // an item came, or the end, even if a cancellation came as well
     }
     if (cancelled_ || ec) {
         // Cancelled: the operation takes no item, and the stream goes on.
         next_.error = make_error(boost::asio::error::operation_aborted);
-        return;
+        return false;
     }
     // The timer expired.
     stream.time_out();
     stream.poll(next_);
+    return false;
 }
 
 void next_state::cancel() noexcept {

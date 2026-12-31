@@ -1,7 +1,9 @@
 #ifndef REMOTE_DETAIL_CALL_H
 #define REMOTE_DETAIL_CALL_H
 
+#include "protocol.h"
 #include "result.h"
+#include "retry.h"
 #include "strand_op.h"
 
 #include <boost/asio/any_io_executor.hpp>
@@ -79,13 +81,19 @@ struct call_request {
     std::string method;
     msgpack::sbuffer params;
     std::optional<std::chrono::milliseconds> timeout;
+    bool idempotent = false;   // whether the call may be sent again after it may have run
 };
+
+/// How often a call to the target may be sent: as the options of a client set it. A call
+/// through a peer is sent once, since the peer's connection does not come back.
+retry_policy retry_policy_of(const call_target &target) noexcept;
 
 /// The state of a call that this side makes, as a strand_op_state. It does not move, since the
 /// session refers to its pending_call.
 ///
-/// The strand starts the call, waits for its response and gives up on it; the members marked
-/// "strand" are used there only. The completion handler's executor takes the outcome.
+/// The strand starts the call, waits for its response, gives up on it, and sends it again as
+/// far as retry_policy_of() allows; the members marked "strand" are used there only. The
+/// completion handler's executor takes the outcome.
 class call_state : public strand_op_state {
 public:
     call_state(const call_state &) = delete;
@@ -93,17 +101,24 @@ public:
     call_state(call_state &&) = delete;
     call_state &operator=(call_state &&) = delete;
 
-    /// Strand. Sends the request. Returns false if the call ended right away: there was no
-    /// connection, or the request could not be sent.
+    /// Strand. Sends the request. Returns true to wait on signal(): for the response, or before
+    /// the call is sent again. Returns false if the call ended right away: there was no
+    /// connection, or the request could not be sent, and the call is not sent again.
     bool begin() noexcept;
 
-    /// Strand. Called when the wait for the response has ended. Gives up on the call if the
-    /// response has not come: then the call timed out, or was cancelled.
-    void end_wait(const boost::system::error_code &ec) noexcept;
+    /// Strand. Called when a wait on signal() has ended. Gives up on an attempt whose response
+    /// has not come: then it timed out, or the call was cancelled. Returns true to wait on
+    /// signal() again: before the call is sent again, or for the response to the call sent
+    /// again.
+    bool end_wait(const boost::system::error_code &ec) noexcept;
 
-    /// Strand. Ends the wait for the response, as a cancellation forwarded from the handler's
-    /// executor asks, if the call still waits.
+    /// Strand. Ends the wait, as a cancellation forwarded from the handler's executor asks, if
+    /// the call has not ended. A cancelled call is not sent again.
     void cancel() noexcept;
+
+    /// Strand. Ends a wait before the call is sent again: the call fails with
+    /// boost::asio::error::operation_aborted. For client::close().
+    void abort() noexcept;
 
     /// The timer that wakes the operation when the response comes, or the call times out.
     boost::asio::steady_timer &signal() noexcept { return call_.signal; }
@@ -122,11 +137,33 @@ protected:
     ~call_state();
 
 private:
+    /// Strand: an attempt. Sends the request, and returns false if that failed right away.
+    bool send() noexcept;
+
+    /// Strand: the request for an attempt, without its header. The params go with it, or are
+    /// shared by the requests of all attempts if the call may be sent again.
+    outgoing_message next_request();
+
+    /// Strand: the attempt has failed. Returns true if the call is to be sent again, once the
+    /// wait on signal() that this starts has ended; otherwise the call has ended.
+    bool retry() noexcept;
+
+    /// Strand: the attempt fails with the given error.
+    void fail(const boost::system::error_code &code) noexcept;
+
+    /// Strand: the client that the call goes to, if it goes to one, not to a peer.
+    client_impl *client() const noexcept;
+
     call_request request_;
     pending_call call_;
-    std::shared_ptr<session> session_;   // strand: the session that the call waits on
-    bool started_ = false;               // strand
-    bool finished_ = false;              // strand
+    std::shared_ptr<session> session_;                       // strand: what the attempt waits on
+    std::shared_ptr<const msgpack::sbuffer> shared_params_;   // strand: if it may be sent again
+    std::uint64_t closes_ = 0;                                // strand: the client's closes()
+    std::size_t attempts_ = 0;                                // strand
+    bool waiting_ = false;    // strand: the attempt waits for its response
+    bool retrying_ = false;   // strand: the call waits before it is sent again
+    bool cancelled_ = false;  // strand
+    bool finished_ = false;   // strand
 };
 
 /// The completion signature of a call: void(std::exception_ptr, Result), or
@@ -212,10 +249,11 @@ private:
 
 /// Calls a procedure on the other side of a connection: sends the request on the strand,
 /// waits for the response there, and completes on the completion handler's associated
-/// executor, or the strand for a handler that has none. The call times out after the given
-/// timeout, or else after the call_timeout of the connection's options.
+/// executor, or the strand for a handler that has none. Each attempt times out after the given
+/// timeout, or else after the call_timeout of the connection's options. A failed attempt is
+/// followed by another one as far as retry_policy_of() allows.
 ///
-/// Supports terminal and partial cancellation. A call that is cancelled or times out sends
+/// Supports terminal and partial cancellation. An attempt that is cancelled or times out sends
 /// remote.cancel, so that the other side cancels its handler.
 template<typename Result, typename Token>
 auto async_call(call_request request,

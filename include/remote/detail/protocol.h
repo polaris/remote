@@ -71,6 +71,8 @@ using message = std::variant<request, response, notification>;
 struct outgoing_message {
     msgpack::sbuffer header;
     msgpack::sbuffer payload;
+    /// Follows the payload. Shared rather than owned, by a call that may be sent again.
+    std::shared_ptr<const msgpack::sbuffer> shared_payload = nullptr;
     /// Released once the message has been written, or dropped because the connection closed.
     std::shared_ptr<void> keep_alive = nullptr;
 };

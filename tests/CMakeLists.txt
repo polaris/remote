@@ -6,6 +6,7 @@ add_executable(remote_tests
         test_generator.cpp
         test_procedure.cpp
         test_protocol.cpp
+        test_retry.cpp
         test_stream.cpp
         test_transport.cpp
         test_unique_function.cpp)

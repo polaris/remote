@@ -23,8 +23,29 @@ struct options {
 
     /// Calls that this side makes, from a client or through a peer, fail with
     /// `error::timed_out` without a response within this time. Zero or negative means no
-    /// timeout. The other side may still execute the call.
+    /// timeout. The other side may still execute the call. A call that is sent again, as
+    /// `max_attempts` allows, has this time for each attempt.
     std::chrono::milliseconds call_timeout{0};
+
+    /// How often a call that this side makes is sent, at most. A call that fails with an error
+    /// of `condition::retryable` is sent again if its procedure is `remote::idempotent`, or if
+    /// the error is also of `condition::not_executed`, so that the other side did not run the
+    /// call. A timeout is not: the other side may have run the call, and only its response was
+    /// late. Before a call is sent again, it waits as `retry_delay` describes.
+    ///
+    /// Cancelled calls are not sent again, nor calls that started before `client::close()`.
+    /// Neither are notifications, streams, and calls through a peer: the connection of a peer
+    /// does not come back. Zero is treated as 1.
+    std::size_t max_attempts = 1;
+
+    /// The wait before a call is sent again for the first time. Each further wait is twice as
+    /// long as the one before, up to `max_retry_delay`. Each wait is shortened by a random part
+    /// of up to half its length, so that clients which failed at the same time do not all try
+    /// again at the same time.
+    std::chrono::milliseconds retry_delay{100};
+
+    /// The longest wait between two attempts.
+    std::chrono::milliseconds max_retry_delay{std::chrono::seconds{10}};
 
     /// The number of calls from the other side that one connection handles at a time: requests
     /// until their responses have been written, and notifications until their handlers return.

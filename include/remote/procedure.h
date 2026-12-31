@@ -37,6 +37,14 @@ struct fixed_string {
     char value[N]{};
 };
 
+/// Marks a procedure as idempotent: running it twice has the same effect as running it once.
+///
+///     inline constexpr remote::procedure<"get", std::string(std::string), remote::idempotent> get;
+///
+/// A call of such a procedure may be sent again when it fails in a way that leaves open whether
+/// the other side ran it, such as a timeout; see options::max_attempts.
+struct idempotent {};
+
 /// Specialize as std::true_type for an aggregate that msgpack serializes through an adaptor you
 /// wrote, instead of through MSGPACK_DEFINE. remote cannot detect such adaptors.
 template<typename T>
@@ -149,15 +157,17 @@ class invocation {
 public:
     using result_type = Result;
 
-    invocation(std::string_view method, msgpack::sbuffer params) noexcept
+    invocation(std::string_view method, msgpack::sbuffer params, bool is_idempotent = false) noexcept
             : method_{method}
-            , params_{std::move(params)} {
+            , params_{std::move(params)}
+            , idempotent_{is_idempotent} {
     }
 
     // msgpack::sbuffer cannot be copied, so copy its bytes.
     invocation(const invocation &other)
             : method_{other.method_}
-            , timeout_{other.timeout_} {
+            , timeout_{other.timeout_}
+            , idempotent_{other.idempotent_} {
         params_.write(other.params_.data(), other.params_.size());
     }
 
@@ -183,18 +193,25 @@ public:
 
     std::optional<std::chrono::milliseconds> timeout() const noexcept { return timeout_; }
 
+    /// Sets the timeout of the call, instead of the call_timeout of the options. With retries,
+    /// it applies to each attempt.
     invocation with_timeout(std::chrono::milliseconds timeout) && {
         timeout_ = timeout;
         return std::move(*this);
     }
 
+    /// Whether the procedure is marked idempotent, so that the call may be sent again after a
+    /// failure that leaves open whether the other side ran it.
+    bool is_idempotent() const noexcept { return idempotent_; }
+
 private:
     std::string_view method_;
     msgpack::sbuffer params_;
     std::optional<std::chrono::milliseconds> timeout_;
+    bool idempotent_ = false;
 };
 
-template<fixed_string Name, typename Signature>
+template<fixed_string Name, typename Signature, typename... Properties>
 class procedure;
 
 /// Names a remote procedure and fixes its signature.
@@ -211,8 +228,10 @@ class procedure;
 /// Both sides are type-checked against the same declaration at compile time. Argument and
 /// result types must be serializable with msgpack. The name is part of the type, so it cannot
 /// dangle.
-template<fixed_string Name, typename Result, typename... Args>
-class procedure<Name, Result(Args...)> {
+///
+/// The only property that may follow the signature is remote::idempotent.
+template<fixed_string Name, typename Result, typename... Args, typename... Properties>
+class procedure<Name, Result(Args...), Properties...> {
     // For a class template, a static_assert with a concept gives the clearest message: the
     // compiler names the type and the requirement it fails.
     static_assert(procedure_result<Result>,
@@ -222,11 +241,16 @@ class procedure<Name, Result(Args...)> {
                     && msgpack_serializable<std::remove_cvref_t<Args>>)
                    && ...),
                   "every argument must be of a type msgpack can serialize");
+    static_assert(sizeof...(Properties) <= 1 && (std::is_same_v<Properties, idempotent> && ...),
+                  "the only property of a procedure is remote::idempotent");
 
 public:
     using result_type = Result;
 
     constexpr std::string_view name() const noexcept { return Name.view(); }
+
+    /// Whether the procedure is marked remote::idempotent.
+    constexpr bool is_idempotent() const noexcept { return sizeof...(Properties) != 0; }
 
     /// Binds arguments to the procedure. The arguments are serialized right away, so they do
     /// not need to outlive the returned invocation.
@@ -235,7 +259,7 @@ public:
         msgpack::packer<msgpack::sbuffer> packer{params};
         packer.pack_array(sizeof...(Args));
         (packer.pack(args), ...);
-        return {name(), std::move(params)};
+        return {name(), std::move(params), is_idempotent()};
     }
 
     /// Rejects arguments that would be narrowed, such as `add(1.5, 2)`. For such arguments
@@ -250,8 +274,8 @@ namespace detail {
 template<typename T>
 struct is_procedure : std::false_type {};
 
-template<fixed_string Name, typename Signature>
-struct is_procedure<procedure<Name, Signature>> : std::true_type {};
+template<fixed_string Name, typename Signature, typename... Properties>
+struct is_procedure<procedure<Name, Signature, Properties...>> : std::true_type {};
 
 }   // namespace detail
 

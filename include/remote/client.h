@@ -22,11 +22,13 @@
 #include <msgpack.hpp>
 
 #include <chrono>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 namespace remote {
@@ -61,14 +63,30 @@ public:
     /// Replaces the connection with one over the given stream. Thread-safe.
     void attach(any_stream stream);
 
+    /// Closes the connection, and ends the calls that wait before they are sent again.
+    /// Thread-safe.
     void close();
 
     const boost::asio::any_io_executor &executor() const noexcept { return executor_; }
 
     const boost::asio::any_io_executor &strand() const noexcept { return strand_; }
 
+    /// How often a call is sent, as the options set it.
+    const retry_policy &retries() const noexcept { return retries_; }
+
     /// The current connection, or nullptr. Strand only.
     const std::shared_ptr<session> &current_session() const noexcept { return session_; }
+
+    /// How often close() has run. Strand only.
+    std::uint64_t closes() const noexcept { return closes_; }
+
+    /// Registers a call that waits before it is sent again, so that close() can end the wait.
+    /// Returns false, and registers nothing, if close() has run since closes() returned the
+    /// given count: then the call is not sent again. Strand only.
+    bool add_retrying(call_state &call, std::uint64_t closes_seen);
+
+    /// Unregisters a call registered with add_retrying(). Strand only.
+    void remove_retrying(call_state &call) noexcept;
 
 private:
     friend struct client_test_access;
@@ -78,6 +96,7 @@ private:
     const boost::asio::any_io_executor executor_;
     const boost::asio::any_io_executor strand_;
     const options options_;
+    const retry_policy retries_;
 
     // The procedures the client serves: filled until the first connection, then moved into
     // shared_handlers_, which every connection shares and nothing changes.
@@ -87,6 +106,8 @@ private:
 
     // Accessed on strand_ only.
     std::shared_ptr<session> session_;
+    std::uint64_t closes_ = 0;
+    std::unordered_set<call_state *> retrying_;
 };
 
 }   // namespace detail
@@ -121,16 +142,16 @@ public:
     ///
     /// Must be called before the client connects. Throws std::logic_error if it has connected
     /// or a procedure with the same name is already registered.
-    template<fixed_string Name, typename Result, typename... Args, typename Handler>
+    template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
         requires handler_for<Handler, Result, Args...>
-    void add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler);
+    void add_procedure(const procedure<Name, Result(Args...), Properties...> &proc, Handler handler);
 
     /// Registers a synchronous handler that runs on the given executor, just like the
     /// server::add_procedure overload that takes one.
-    template<fixed_string Name, typename Result, typename... Args, typename Handler>
+    template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
         requires synchronous_handler_for<Handler, Result, Args...>
-    void add_procedure(const procedure<Name, Result(Args...)> &proc, const boost::asio::any_io_executor &executor,
-                       Handler handler);
+    void add_procedure(const procedure<Name, Result(Args...), Properties...> &proc,
+                       const boost::asio::any_io_executor &executor, Handler handler);
 
     /// Connects to a server, replacing an existing connection.
     ///
@@ -165,6 +186,9 @@ public:
     /// associated allocator. Supports terminal and partial per-operation cancellation; a
     /// cancelled call completes with boost::asio::error::operation_aborted and its response is
     /// discarded.
+    ///
+    /// A call that fails may be sent again, as options::max_attempts describes. It then
+    /// completes with the outcome of its last attempt.
     template<typename Result, typename Token = boost::asio::default_completion_token_t<executor_type>>
     auto async_call(invocation<Result> call, Token &&token = {});
 
@@ -189,7 +213,8 @@ public:
     template<typename Result>
     void notify(invocation<Result> call);
 
-    /// Closes the connection. Pending calls fail with boost::asio::error::operation_aborted.
+    /// Closes the connection. Pending calls fail with boost::asio::error::operation_aborted,
+    /// and so do the calls that wait before they are sent again.
     void close();
 
     executor_type get_executor() const noexcept;
@@ -200,16 +225,16 @@ private:
     std::shared_ptr<detail::client_impl> impl_;
 };
 
-template<fixed_string Name, typename Result, typename... Args, typename Handler>
+template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
     requires handler_for<Handler, Result, Args...>
-void client::add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler) {
+void client::add_procedure(const procedure<Name, Result(Args...), Properties...> &proc, Handler handler) {
     impl_->add_handler(proc.name(), detail::make_handler<Result, Args...>(std::move(handler)));
 }
 
-template<fixed_string Name, typename Result, typename... Args, typename Handler>
+template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
     requires synchronous_handler_for<Handler, Result, Args...>
-void client::add_procedure(const procedure<Name, Result(Args...)> &proc, const boost::asio::any_io_executor &executor,
-                           Handler handler) {
+void client::add_procedure(const procedure<Name, Result(Args...), Properties...> &proc,
+                           const boost::asio::any_io_executor &executor, Handler handler) {
     impl_->add_handler(proc.name(), detail::make_handler_on<Result, Args...>(executor, std::move(handler)));
 }
 
@@ -242,6 +267,7 @@ template<typename Result, typename Token>
 auto client::async_call(invocation<Result> call, Token &&token) {
     static_assert(!detail::is_stream<Result>::value, "a stream procedure is called with open()");
     const auto timeout = call.timeout();
+    const bool idempotent = call.is_idempotent();
     // The call starts on the strand, possibly after the invocation, and the string its method
     // name refers to, are gone: the name is copied. The arguments are moved as they were
     // serialized.
@@ -250,7 +276,8 @@ auto client::async_call(invocation<Result> call, Token &&token) {
                                        .strand = impl_->strand(),
                                        .method = std::move(method),
                                        .params = std::move(call).params(),
-                                       .timeout = timeout},
+                                       .timeout = timeout,
+                                       .idempotent = idempotent},
                                       std::forward<Token>(token));
 }
 // NOLINTEND(clang-analyzer-unix.Malloc)
@@ -265,11 +292,13 @@ stream<T> client::open(invocation<stream<T>> call) {
     const auto timeout = call.timeout();
     // Copied for the same reason as in async_call().
     std::string method{call.method()};
+    // Streams are not sent again.
     return stream<T>{detail::stream_state::open({.target = impl_,
                                                  .strand = impl_->strand(),
                                                  .method = std::move(method),
                                                  .params = std::move(call).params(),
-                                                 .timeout = timeout})};
+                                                 .timeout = timeout,
+                                                 .idempotent = false})};
 }
 
 template<typename Result>

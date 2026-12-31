@@ -75,9 +75,9 @@ public:
     ///
     /// Must be called before start(). Throws std::logic_error if the server has been started
     /// or a procedure with the same name is already registered.
-    template<fixed_string Name, typename Result, typename... Args, typename Handler>
+    template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
         requires handler_for<Handler, Result, Args...>
-    void add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler);
+    void add_procedure(const procedure<Name, Result(Args...), Properties...> &proc, Handler handler);
 
     /// Registers a synchronous handler that runs on the given executor, a thread_pool's for
     /// example, instead of the strand of its connection, so that a handler which blocks or
@@ -93,10 +93,10 @@ public:
     /// thread, such as a locked std::mutex, across a co_yield.
     ///
     /// Must be called before start(), like the overload without an executor.
-    template<fixed_string Name, typename Result, typename... Args, typename Handler>
+    template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
         requires synchronous_handler_for<Handler, Result, Args...>
-    void add_procedure(const procedure<Name, Result(Args...)> &proc, const boost::asio::any_io_executor &executor,
-                       Handler handler);
+    void add_procedure(const procedure<Name, Result(Args...), Properties...> &proc,
+                       const boost::asio::any_io_executor &executor, Handler handler);
 
     /// Starts accepting connections. Throws std::logic_error if the server has been started.
     void start();
@@ -144,16 +144,16 @@ private:
     std::shared_ptr<detail::server_impl> impl_;
 };
 
-template<fixed_string Name, typename Result, typename... Args, typename Handler>
+template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
     requires handler_for<Handler, Result, Args...>
-void server::add_procedure(const procedure<Name, Result(Args...)> &proc, Handler handler) {
+void server::add_procedure(const procedure<Name, Result(Args...), Properties...> &proc, Handler handler) {
     add_handler(proc.name(), detail::make_handler<Result, Args...>(std::move(handler)));
 }
 
-template<fixed_string Name, typename Result, typename... Args, typename Handler>
+template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
     requires synchronous_handler_for<Handler, Result, Args...>
-void server::add_procedure(const procedure<Name, Result(Args...)> &proc, const boost::asio::any_io_executor &executor,
-                           Handler handler) {
+void server::add_procedure(const procedure<Name, Result(Args...), Properties...> &proc,
+                           const boost::asio::any_io_executor &executor, Handler handler) {
     add_handler(proc.name(), detail::make_handler_on<Result, Args...>(executor, std::move(handler)));
 }
 

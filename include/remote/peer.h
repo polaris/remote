@@ -39,7 +39,9 @@ public:
     using executor_type = boost::asio::any_io_executor;
 
     /// Calls a procedure on the other side, just like client::async_call. The call uses the
-    /// call_timeout of the side that makes it, unless the invocation sets its own.
+    /// call_timeout of the side that makes it, unless the invocation sets its own. It is sent
+    /// once, even if options::max_attempts allows more: the connection of a peer does not come
+    /// back once it has failed.
     ///
     /// A handler must not block until such a call completes, for example on a future: the
     /// response arrives on the strand that the blocked handler holds.
@@ -81,11 +83,13 @@ auto peer::async_call(invocation<Result> call, Token &&token) const {
     const auto timeout = call.timeout();
     // Copied for the same reason as in client::async_call.
     std::string method{call.method()};
+    // Not sent again, whether idempotent or not: the connection of a peer does not come back.
     return detail::async_call<Result>({.target = session_,
                                        .strand = strand_,
                                        .method = std::move(method),
                                        .params = std::move(call).params(),
-                                       .timeout = timeout},
+                                       .timeout = timeout,
+                                       .idempotent = false},
                                       std::forward<Token>(token));
 }
 // NOLINTEND(clang-analyzer-unix.Malloc)
@@ -98,7 +102,8 @@ stream<T> peer::open(invocation<stream<T>> call) const {
                                                  .strand = strand_,
                                                  .method = std::move(method),
                                                  .params = std::move(call).params(),
-                                                 .timeout = timeout})};
+                                                 .timeout = timeout,
+                                                 .idempotent = false})};
 }
 
 template<typename Result>

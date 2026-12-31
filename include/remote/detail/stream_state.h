@@ -102,8 +102,8 @@ public:
     bool begin() noexcept;
 
     /// Strand. The wait has ended: an item came, or the end, or the wait was cancelled, or it
-    /// timed out.
-    void end_wait(const boost::system::error_code &ec) noexcept;
+    /// timed out. Returns false: the operation does not wait again.
+    bool end_wait(const boost::system::error_code &ec) noexcept;
 
     /// Strand. Ends the wait, as a cancellation forwarded from the handler's executor asks.
     void cancel() noexcept;

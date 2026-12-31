@@ -33,7 +33,7 @@ struct with_define {
 
 inline constexpr remote::procedure<"add", int(int, int)> add;
 inline constexpr remote::procedure<"echo", std::string(const std::string &)> echo;
-inline constexpr remote::procedure<"get", std::optional<std::string>(std::string)> get;
+inline constexpr remote::procedure<"get", std::optional<std::string>(std::string), remote::idempotent> get;
 inline constexpr remote::procedure<"count", remote::stream<int>(int)> count;
 
 template<typename Procedure, typename... Ts>
@@ -131,6 +131,14 @@ static_assert(remote::synchronous_handler_for<remote::generator<int> (*)(int), r
 static_assert(
         !remote::synchronous_handler_for<boost::asio::awaitable<remote::generator<int>> (*)(int), remote::stream<int>, int>);
 
+// A procedure may be marked idempotent. It is registered, called and put into a service like
+// any other.
+static_assert(get.is_idempotent());
+static_assert(!add.is_idempotent());
+static_assert(get.name() == "get");
+static_assert(callable_with<decltype(get), std::string>);
+static_assert(registrable<decltype(get), std::optional<std::string> (*)(std::string)>);
+
 // Only streams are opened.
 static_assert(openable<remote::stream<int>>);
 static_assert(!openable<int>);
@@ -153,6 +161,16 @@ TEST_CASE("invocations carry the serialized arguments", "[procedure]") {
 
     const auto params = msgpack::unpack(call.params().data(), call.params().size());
     CHECK(params.get().as<std::tuple<int, int>>() == std::tuple{2, 3});
+}
+
+TEST_CASE("invocations know whether their procedure is idempotent", "[procedure]") {
+    CHECK(get("key").is_idempotent());
+    CHECK_FALSE(add(1, 2).is_idempotent());
+    CHECK(get("key").with_timeout(std::chrono::milliseconds{5}).is_idempotent());
+
+    const auto original = get("key");
+    const auto copy = original;   // NOLINT(performance-unnecessary-copy-initialization): tests the copy
+    CHECK(copy.is_idempotent());
 }
 
 TEST_CASE("invocations can be copied", "[procedure]") {

@@ -336,7 +336,7 @@ boost::asio::awaitable<void> session::serve_notification(std::shared_ptr<session
     }
 }
 
-void session::start_call(pending_call &call, std::string_view method, msgpack::sbuffer params,
+void session::start_call(pending_call &call, std::string_view method, outgoing_message request,
                          std::optional<std::chrono::milliseconds> timeout) {
     if (!is_open()) {
         throw boost::system::system_error{error::not_connected};
@@ -344,7 +344,7 @@ void session::start_call(pending_call &call, std::string_view method, msgpack::s
     // A timeout set on the invocation overrides the default.
     call.signal.expires_at(deadline_after(timeout.value_or(call_timeout_)));
     const std::uint32_t msgid = allocate_msgid();
-    outgoing_message request{.header = pack_request_header(msgid, method), .payload = std::move(params)};
+    request.header = pack_request_header(msgid, method);
     calls_.emplace(msgid, outgoing_call{.call = &call, .owner = nullptr});
     call.msgid = msgid;
     ++waiting_calls_;

@@ -98,11 +98,11 @@ public:
 
     /// Starts a call of a procedure on the other side: registers it under a message ID that no
     /// other call of this session uses, sends the request, a header packed for that ID followed
-    /// by the params as they were serialized, and sets the call's deadline: after the given
-    /// timeout, or else after the call_timeout of the options. complete() wakes the call when
-    /// the response arrives, or when the connection ends. Throws error::not_connected if the
-    /// connection is closed.
-    void start_call(pending_call &call, std::string_view method, msgpack::sbuffer params,
+    /// by the params as they were serialized, which `request` holds as its payload or
+    /// shared_payload, and sets the call's deadline: after the given timeout, or else after the
+    /// call_timeout of the options. complete() wakes the call when the response arrives, or
+    /// when the connection ends. Throws error::not_connected if the connection is closed.
+    void start_call(pending_call &call, std::string_view method, outgoing_message request,
                     std::optional<std::chrono::milliseconds> timeout);
 
     /// Starts a stream: registers it like a call, and sends the request with credit for as many

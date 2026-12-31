@@ -61,6 +61,7 @@ add_library(remote
         src/peer.cpp
         src/pipe.cpp
         src/protocol.cpp
+        src/retry.cpp
         src/server.cpp
         src/session.cpp
         src/stream.cpp)

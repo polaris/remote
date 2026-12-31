@@ -120,6 +120,9 @@ void connection::write_queued() {
         if (queued.payload.size() != 0) {
             buffers_.emplace_back(queued.payload.data(), queued.payload.size());
         }
+        if (queued.shared_payload && queued.shared_payload->size() != 0) {
+            buffers_.emplace_back(queued.shared_payload->data(), queued.shared_payload->size());
+        }
     }
     // A span, because async_write copies the buffer sequence it is given; buffers_ itself does
     // not change while the write is in flight. The completion runs on the strand, whatever the

@@ -33,7 +33,8 @@ void disable_nagle(boost::asio::ip::tcp::socket &socket) {
 client_impl::client_impl(const boost::asio::any_io_executor &executor, const options &opts)
         : executor_{executor}
         , strand_{boost::asio::make_strand(executor)}
-        , options_{opts} {
+        , options_{opts}
+        , retries_{opts} {
 }
 
 void client_impl::add_handler(std::string_view name, procedure_handler &&handler) {
@@ -95,6 +96,18 @@ void client_impl::replace_session(const std::shared_ptr<client_impl> &self, any_
                           });
 }
 
+bool client_impl::add_retrying(call_state &call, std::uint64_t closes_seen) {
+    if (closes_seen != closes_) {
+        return false;
+    }
+    retrying_.insert(&call);
+    return true;
+}
+
+void client_impl::remove_retrying(call_state &call) noexcept {
+    retrying_.erase(&call);
+}
+
 void client_impl::notify(outgoing_message notification) {
     boost::asio::dispatch(strand_, [self = shared_from_this(),
                                     notification = std::move(notification)]() mutable {
@@ -106,6 +119,12 @@ void client_impl::notify(outgoing_message notification) {
 
 void client_impl::close() {
     boost::asio::dispatch(strand_, [self = shared_from_this()] {
+        ++self->closes_;
+        // Ending the waits does not change retrying_: the calls take themselves out of it when
+        // they get to run on the strand again.
+        for (call_state *const call : self->retrying_) {
+            call->abort();
+        }
         if (self->session_) {
             self->session_->close();
             self->session_.reset();

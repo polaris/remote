@@ -31,6 +31,7 @@ int sum = co_await client.async_call(add(1, 2));
 - **Interoperable.** The wire format is plain msgpack-rpc, so implementations in other languages can talk to it.
 - **Robust against bad input.** A malformed or oversized message closes only the offending connection.
 - **Backpressure.** A connection handles a bounded number of calls from the other side at a time, and stops reading at the limit.
+- **Retries.** A client can send a failed call again, if the other side did not run it or the procedure is marked idempotent.
 - **Graceful stop.** `server::async_stop` lets the calls in flight finish, and refuses new ones until the connections are closed.
 
 ## Example
@@ -40,10 +41,10 @@ The [`examples/kv_store`](examples/kv_store) directory has a small key-value sto
 ```cpp
 // kv_api.h - shared by server and client
 namespace kv {
-    inline constexpr remote::procedure<"kv.put", void(std::string, std::string)> put;
-    inline constexpr remote::procedure<"kv.get", std::optional<std::string>(std::string)> get;
+    inline constexpr remote::procedure<"kv.put", void(std::string, std::string), remote::idempotent> put;
+    inline constexpr remote::procedure<"kv.get", std::optional<std::string>(std::string), remote::idempotent> get;
     inline constexpr remote::procedure<"kv.erase", bool(std::string)> erase;
-    inline constexpr remote::procedure<"kv.keys", std::vector<std::string>()> keys;
+    inline constexpr remote::procedure<"kv.keys", std::vector<std::string>(), remote::idempotent> keys;
 }
 ```
 
@@ -299,6 +300,40 @@ Failures are thrown as `boost::system::system_error`. The error code tells you w
 | `remote::error::overloaded` | The other side was handling `max_in_flight` calls and refused this one without running it. See [Backpressure](#backpressure). |
 | `remote::error::shutting_down` | The server is stopping gracefully and refused this call without running it. See [Stopping a server](#stopping-a-server). |
 | `boost::asio::error::*` | Transport errors, and `operation_aborted` for cancelled calls. |
+
+Errors that call for the same reaction belong to the same condition, whether they come from remote or from the operating system:
+
+- `remote::condition::retryable`: sending the call again may succeed. The connection failed, there was none, there was no response in time, or the other side refused the call for now.
+- `remote::condition::not_executed`: the other side did not run the call.
+
+```cpp
+catch (const boost::system::system_error &ex) {
+    if (ex.code() == remote::condition::retryable) { … }
+}
+```
+
+## Retries
+
+A client can send a call again when it fails. This is off by default:
+
+```cpp
+remote::client client{executor, {.max_attempts = 5}};
+```
+
+**Which calls are sent again.** A call that fails with an error of `retryable` is sent again, up to `max_attempts` times in all, if
+
+- the error also belongs to `not_executed`: there was no connection, or the other side refused the call with `overloaded` or `shutting_down`, or
+- the procedure is marked idempotent, so that running it twice has the same effect as running it once:
+
+```cpp
+inline constexpr remote::procedure<"kv.get", std::optional<std::string>(std::string), remote::idempotent> get;
+```
+
+A timeout is not `not_executed`. The other side may have run the call, and only the response was late. The same holds for a connection that fails while the call waits for its response. A procedure that is not idempotent, such as a transfer between two accounts, would then run twice. The `call_timeout`, or the timeout of the invocation, applies to each attempt, and the call completes with the outcome of its last one.
+
+Cancelled calls are not sent again, and neither are notifications, streams, and calls through a peer, whose connection does not come back. `client.close()` fails the calls that wait to be sent again with `operation_aborted`.
+
+**Waits.** Before each attempt the client waits: `retry_delay` (100 ms) before the first one, twice as long before each further one, up to `max_retry_delay` (10 s). Each wait is shortened by a random part of up to half, so that clients which failed at the same time do not all try again at the same time.
 
 ## Message limits
 

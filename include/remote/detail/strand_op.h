@@ -28,7 +28,8 @@ namespace remote::detail {
 /// called. A derived class adds what the operation does, in these member functions:
 ///
 ///     bool begin() noexcept;                         strand: true to wait on signal()
-///     void end_wait(const error_code &ec) noexcept;  strand: the wait has ended
+///     bool end_wait(const error_code &ec) noexcept;  strand: the wait has ended; true to wait
+///                                                    on signal() again
 ///     void cancel() noexcept;                        strand: a cancellation, forwarded; it
 ///                                                    calls cancel_done() last
 ///     boost::asio::steady_timer &signal() noexcept;  the timer that the operation waits on
@@ -191,12 +192,16 @@ struct begin_step {
     }
 };
 
-/// Strand: the wait has ended. Goes on on the handler's executor.
+/// Strand: the wait has ended. Waits again if the state asks for it, as a call does that is
+/// sent again, and else goes on on the handler's executor.
 template<typename Self, typename State>
 struct wait_step {
     static void run(Self &&self, State &state, const boost::system::error_code &ec) {
-        state.end_wait(ec);
-        return_step<Self, State>::run(std::move(self), state);
+        if (state.end_wait(ec)) {
+            state.signal().async_wait(strand_step<Self, State, wait_step>{std::move(self), state});
+        } else {
+            return_step<Self, State>::run(std::move(self), state);
+        }
     }
 };
 
