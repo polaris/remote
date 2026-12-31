@@ -8,6 +8,7 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 #include <boost/asio/buffer.hpp>
+#include <boost/system/error_code.hpp>
 
 #include <msgpack.hpp>
 
@@ -46,6 +47,10 @@ public:
 
     bool is_open() const noexcept { return open_; }
 
+    /// The error of a write that failed while the connection was open, and so closed it; none
+    /// otherwise. A read that waits then fails only because the connection was closed.
+    const boost::system::error_code &write_error() const noexcept { return write_error_; }
+
     const boost::asio::any_io_executor &get_executor() const noexcept { return strand_; }
 
 private:
@@ -57,6 +62,7 @@ private:
     const boost::asio::any_io_executor strand_;
     bool open_ = true;
     bool closing_ = false;   // close_when_written() was called
+    boost::system::error_code write_error_;
 
     const std::size_t max_message_size_;
     std::size_t message_size_ = 0;

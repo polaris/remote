@@ -19,6 +19,7 @@
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/write.hpp>
+#include <boost/system/system_error.hpp>
 
 #include <array>
 #include <chrono>
@@ -184,6 +185,79 @@ TEST_CASE("connections write what they have queued before they close when asked 
     CHECK(received == message_count);
     CHECK(end == asio::error::eof);
     CHECK_FALSE(conn->is_open());
+}
+
+namespace {
+
+// One end of a pipe whose writes fail, as when a connection breaks in the direction that this
+// side sends. They go to a second pipe whose other end is closed. The reads go on waiting, since
+// nothing reaches them.
+class broken_writes {
+public:
+    using executor_type = remote::pipe_stream::executor_type;
+
+    broken_writes(remote::pipe_stream end, remote::pipe_stream dead_end)
+            : end_{std::move(end)}
+            , dead_end_{std::move(dead_end)} {
+    }
+
+    executor_type get_executor() const noexcept { return end_.get_executor(); }
+
+    template<typename MutableBufferSequence, typename Token>
+    auto async_read_some(const MutableBufferSequence &buffers, Token &&token) {
+        return end_.async_read_some(buffers, std::forward<Token>(token));
+    }
+
+    // A false alarm: the analyzer reports a leak of the type-erased handler that any_stream
+    // passes in, which it loses track of in get_associated_executor(). The pipe's operation
+    // takes the handler over.
+    // NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks)
+    template<typename ConstBufferSequence, typename Token>
+    auto async_write_some(const ConstBufferSequence &buffers, Token &&token) {
+        return dead_end_.async_write_some(buffers, std::forward<Token>(token));
+    }
+    // NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
+
+    void close(boost::system::error_code &ec) noexcept {
+        end_.close(ec);
+        dead_end_.close();
+    }
+
+private:
+    remote::pipe_stream end_;
+    remote::pipe_stream dead_end_;
+};
+
+// Completes with the error code that the operation fails with, or with none.
+template<typename T>
+asio::awaitable<boost::system::error_code> error_code_of(asio::awaitable<T> operation) {
+    try {
+        co_await std::move(operation);
+    } catch (const boost::system::system_error &ex) {
+        co_return ex.code();
+    }
+    co_return boost::system::error_code{};
+}
+
+}   // namespace
+
+TEST_CASE("calls fail with the error of the write that broke their connection", "[transport]") {
+    asio::io_context io;
+    remote::server server{io.get_executor()};
+    add_procedures(server);
+    server.start();
+    auto [client_end, server_end] = remote::make_pipe(io.get_executor());
+    server.serve(std::move(server_end));
+    auto [dead_end, closed_end] = remote::make_pipe(io.get_executor());
+    closed_end.close();
+    remote::client client{io.get_executor()};
+    client.attach(broken_writes{std::move(client_end), std::move(dead_end)});
+
+    // The request cannot be written, and the connection closes. The call fails with the error of
+    // the write, which is retryable, not with the operation_aborted of the read that waited.
+    const auto ec = run(io, error_code_of(client.async_call(add(1, 2), asio::use_awaitable)));
+    CHECK(ec == asio::error::broken_pipe);
+    CHECK(ec == remote::condition::retryable);
 }
 
 TEST_CASE("waiting pipe operations can be cancelled", "[transport]") {

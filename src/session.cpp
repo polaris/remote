@@ -96,6 +96,10 @@ boost::asio::awaitable<boost::system::error_code> session::run(std::shared_ptr<s
     } catch (...) {
         reason = error::protocol_error;
     }
+    // A write that failed closed the connection, and the reader failed only because of that.
+    if (self->conn_->write_error()) {
+        reason = self->conn_->write_error();
+    }
     self->conn_->close();
     self->fail_pending_calls(reason);
     self->cancel_incoming_calls();

@@ -137,6 +137,11 @@ void connection::write_queued() {
 void connection::written(const boost::system::error_code &ec) {
     writing_.clear();
     if (ec) {
+        // A write in flight fails, too, when the connection is closed. Only a write that fails
+        // on an open connection closes it.
+        if (open_) {
+            write_error_ = ec;
+        }
         queue_.clear();
         close();
         return;
