@@ -26,7 +26,9 @@ find_package(Threads REQUIRED)
 add_library(remote_project_options INTERFACE)
 target_compile_definitions(remote_project_options INTERFACE BOOST_ASIO_NO_DEPRECATED)
 if(MSVC)
-    target_compile_options(remote_project_options INTERFACE /W4 $<$<BOOL:${REMOTE_WARNINGS_AS_ERRORS}>:/WX>)
+    # /bigobj: the tests of client and server need more sections than an object file holds by
+    # default (C1128).
+    target_compile_options(remote_project_options INTERFACE /W4 /bigobj $<$<BOOL:${REMOTE_WARNINGS_AS_ERRORS}>:/WX>)
 else()
     target_compile_options(remote_project_options INTERFACE
             -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion
