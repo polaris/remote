@@ -1,6 +1,8 @@
 #include <remote/remote.h>
 #include <remote/detail/session.h>
 
+#include "faulty_streams.h"
+
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_string.hpp>
@@ -22,6 +24,7 @@
 #include <boost/asio/thread_pool.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/write.hpp>
+#include <boost/system/errc.hpp>
 
 #include <algorithm>
 #include <array>
@@ -32,6 +35,7 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -1409,6 +1413,53 @@ TEST_CASE("a peer that does not read its refusals is disconnected", "[server][ba
     // it had read all requests. Its own call on the connection fails with too_many_refusals.
     CHECK(callback_outcome == remote::error::too_many_refusals);
     CHECK(write_outcome == asio::error::broken_pipe);
+}
+
+TEST_CASE("a connection that ends for an exception tells which", "[server][bidi]") {
+    std::exception_ptr exception;
+    boost::system::error_code expected;
+    SECTION("out of memory") {
+        exception = std::make_exception_ptr(std::bad_alloc{});
+        expected = make_error_code(boost::system::errc::not_enough_memory);
+    }
+    SECTION("an exception that streams do not throw") {
+        exception = std::make_exception_ptr(std::runtime_error{"not a stream's error"});
+        expected = make_error_code(boost::system::errc::io_error);
+    }
+
+    asio::io_context io;
+    remote::server server{io.get_executor(), remote::options{.max_in_flight = 1}};
+    std::optional<boost::system::error_code> callback_outcome;
+    server.add_procedure(api::greet, [&callback_outcome](remote::context &ctx) {
+        return call_back_recording(ctx.peer(), &callback_outcome);
+    });
+    server.start();
+    auto [ours, theirs] = remote::make_pipe(io.get_executor());
+    // The server's first write is the call back. Its second write, of the refusal of the call
+    // behind greet, throws when the reader starts it.
+    server.serve(throwing_writes{std::move(theirs), 1, exception});
+
+    // One request at a time, each handled before the next is sent, so that the server calls back
+    // before it refuses.
+    const auto send_request = [&](std::uint32_t msgid, const auto &call) {
+        const msgpack::sbuffer request = remote::detail::pack_request(msgid, call.method(), call.params());
+        asio::co_spawn(
+                io,
+                [&]() -> asio::awaitable<void> {
+                    co_await asio::async_write(ours, asio::buffer(request.data(), request.size()),
+                                               asio::as_tuple(asio::use_awaitable));
+                },
+                asio::detached);
+        io.restart();
+        while (io.poll() != 0) {
+        }
+    };
+    send_request(0, api::greet());
+    send_request(1, api::record(1));
+
+    // The connection ended, and the server's call on it fails with the error code for the
+    // exception, not with protocol_error.
+    CHECK(callback_outcome == expected);
 }
 
 TEST_CASE_METHOD(fixture, "stopping a server gracefully lets the calls in flight finish", "[server][stop]") {

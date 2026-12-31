@@ -13,10 +13,17 @@
 #include <msgpack.hpp>
 
 #include <cstddef>
+#include <exception>
 #include <memory>
 #include <vector>
 
 namespace remote::detail {
+
+/// The error code that tells why a connection ended because of an exception, which ex holds:
+/// the code of a boost::system::system_error, errc::not_enough_memory for std::bad_alloc, and
+/// errc::io_error for anything else, which only a stream of one's own throws when an operation
+/// is started.
+boost::system::error_code error_code_for(const std::exception_ptr &ex) noexcept;
 
 /// A stream of msgpack messages over any connected byte stream.
 ///

@@ -321,6 +321,8 @@ Failures are thrown as `boost::system::system_error`. The error code tells you w
 | `remote::error::shutting_down` | The server is stopping gracefully and refused this call without running it. See [Stopping a server](#stopping-a-server). |
 | `remote::error::too_many_refusals` | This side closed the connection: the other side kept sending calls beyond `max_in_flight` without reading the refusals. See [Backpressure](#backpressure). |
 | `boost::asio::error::*` | Transport errors, and `operation_aborted` for cancelled calls. |
+| `boost::system::errc::not_enough_memory` | This side ran out of memory while it handled the connection, and closed it. |
+| `boost::system::errc::io_error` | This side's stream threw something other than a `boost::system::system_error`, and the connection was closed. |
 
 Errors that call for the same reaction belong to the same condition, whether they come from remote or from the operating system:
 

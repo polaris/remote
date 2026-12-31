@@ -2,6 +2,8 @@
 #include <remote/detail/connection.h>
 #include <remote/detail/protocol.h>
 
+#include "faulty_streams.h"
+
 #include <catch2/catch_test_macros.hpp>
 
 #include <boost/asio/as_tuple.hpp>
@@ -19,6 +21,7 @@
 #include <boost/asio/this_coro.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/asio/write.hpp>
+#include <boost/system/errc.hpp>
 #include <boost/system/system_error.hpp>
 
 #include <array>
@@ -27,6 +30,7 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <new>
 #include <optional>
 #include <random>
 #include <stdexcept>
@@ -189,45 +193,6 @@ TEST_CASE("connections write what they have queued before they close when asked 
 
 namespace {
 
-// One end of a pipe whose writes fail, as when a connection breaks in the direction that this
-// side sends. They go to a second pipe whose other end is closed. The reads go on waiting, since
-// nothing reaches them.
-class broken_writes {
-public:
-    using executor_type = remote::pipe_stream::executor_type;
-
-    broken_writes(remote::pipe_stream end, remote::pipe_stream dead_end)
-            : end_{std::move(end)}
-            , dead_end_{std::move(dead_end)} {
-    }
-
-    executor_type get_executor() const noexcept { return end_.get_executor(); }
-
-    template<typename MutableBufferSequence, typename Token>
-    auto async_read_some(const MutableBufferSequence &buffers, Token &&token) {
-        return end_.async_read_some(buffers, std::forward<Token>(token));
-    }
-
-    // A false alarm: the analyzer reports a leak of the type-erased handler that any_stream
-    // passes in, which it loses track of in get_associated_executor(). The pipe's operation
-    // takes the handler over.
-    // NOLINTBEGIN(clang-analyzer-cplusplus.NewDeleteLeaks)
-    template<typename ConstBufferSequence, typename Token>
-    auto async_write_some(const ConstBufferSequence &buffers, Token &&token) {
-        return dead_end_.async_write_some(buffers, std::forward<Token>(token));
-    }
-    // NOLINTEND(clang-analyzer-cplusplus.NewDeleteLeaks)
-
-    void close(boost::system::error_code &ec) noexcept {
-        end_.close(ec);
-        dead_end_.close();
-    }
-
-private:
-    remote::pipe_stream end_;
-    remote::pipe_stream dead_end_;
-};
-
 // Completes with the error code that the operation fails with, or with none.
 template<typename T>
 asio::awaitable<boost::system::error_code> error_code_of(asio::awaitable<T> operation) {
@@ -258,6 +223,16 @@ TEST_CASE("calls fail with the error of the write that broke their connection", 
     const auto ec = run(io, error_code_of(client.async_call(add(1, 2), asio::use_awaitable)));
     CHECK(ec == asio::error::broken_pipe);
     CHECK(ec == remote::condition::retryable);
+}
+
+TEST_CASE("an exception that ends a connection is told by its error code", "[transport]") {
+    using remote::detail::error_code_for;
+    CHECK(error_code_for(std::make_exception_ptr(boost::system::system_error{asio::error::eof})) == asio::error::eof);
+    CHECK(error_code_for(std::make_exception_ptr(boost::system::system_error{remote::error::message_too_large}))
+          == remote::error::message_too_large);
+    CHECK(error_code_for(std::make_exception_ptr(std::bad_alloc{})) == boost::system::errc::not_enough_memory);
+    CHECK(error_code_for(std::make_exception_ptr(std::runtime_error{"not a stream's error"}))
+          == boost::system::errc::io_error);
 }
 
 TEST_CASE("waiting pipe operations can be cancelled", "[transport]") {
