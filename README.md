@@ -31,7 +31,7 @@ int sum = co_await client.async_call(add(1, 2));
 - **Interoperable.** The wire format is plain msgpack-rpc, so implementations in other languages can talk to it.
 - **Robust against bad input.** A malformed or oversized message closes only the offending connection.
 - **Backpressure.** A connection handles a bounded number of calls from the other side at a time, and stops reading at the limit.
-- **Retries.** A client can send a failed call again, if the other side did not run it or the procedure is marked idempotent.
+- **Retries and reconnecting.** A client can send a failed call again, if the other side did not run it or the procedure is marked idempotent, and connect again when its connection fails.
 - **Graceful stop.** `server::async_stop` lets the calls in flight finish, and refuses new ones until the connections are closed.
 
 ## Example
@@ -312,12 +312,12 @@ catch (const boost::system::system_error &ex) {
 }
 ```
 
-## Retries
+## Retries and reconnecting
 
-A client can send a call again when it fails. This is off by default:
+A client can send a call again when it fails, and connect again when its connection fails. Both are off by default:
 
 ```cpp
-remote::client client{executor, {.max_attempts = 5}};
+remote::client client{executor, {.max_attempts = 5, .reconnect = true}};
 ```
 
 **Which calls are sent again.** A call that fails with an error of `retryable` is sent again, up to `max_attempts` times in all, if
@@ -333,7 +333,9 @@ A timeout is not `not_executed`. The other side may have run the call, and only 
 
 Cancelled calls are not sent again, and neither are notifications, streams, and calls through a peer, whose connection does not come back. `client.close()` fails the calls that wait to be sent again with `operation_aborted`.
 
-**Waits.** Before each attempt the client waits: `retry_delay` (100 ms) before the first one, twice as long before each further one, up to `max_retry_delay` (10 s). Each wait is shortened by a random part of up to half, so that clients which failed at the same time do not all try again at the same time.
+**Reconnecting.** With `reconnect`, a client whose connection fails connects again: to the endpoint it connected to with `async_connect`, or to the host and service, which it resolves again. Until then, calls fail with `not_connected`, which belongs to `not_executed`, so with `max_attempts` they wait for the new connection. The client stops reconnecting when it is closed, connects elsewhere, or is given a stream with `attach`, which it cannot make again on its own. If `async_connect` itself fails, it reports the error, and the client does not try again.
+
+**Waits.** Before each attempt the client waits: `retry_delay` (100 ms) before the first one, twice as long before each further one, up to `max_retry_delay` (10 s). Each wait is shortened by a random part of up to half, so that clients which lost their connection at the same time do not all come back at the same time.
 
 ## Message limits
 

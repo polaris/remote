@@ -14,6 +14,7 @@
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/async_result.hpp>
 #include <boost/asio/awaitable.hpp>
+#include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/use_future.hpp>
@@ -30,6 +31,7 @@
 #include <string_view>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 
 namespace remote {
 
@@ -40,15 +42,23 @@ class session;
 /// Gives tests access to internals. Defined only by the tests.
 struct client_test_access;
 
+/// A host and a service, which a client resolves before it connects.
+struct host_and_service {
+    std::string host;
+    std::string service;
+};
+
+/// Where a client connects to.
+using connect_target = std::variant<boost::asio::ip::tcp::endpoint, host_and_service>;
+
 class client_impl : public std::enable_shared_from_this<client_impl> {
 public:
     client_impl(const boost::asio::any_io_executor &executor, const options &opts);
 
-    static boost::asio::awaitable<void> connect(std::shared_ptr<client_impl> self,
-                                                boost::asio::ip::tcp::endpoint endpoint);
-
-    static boost::asio::awaitable<void> connect(std::shared_ptr<client_impl> self, std::string host,
-                                                std::string service);
+    /// Connects to the target, and makes the connection the client's. If the options say so,
+    /// the client connects to the target again whenever the connection fails, until it is
+    /// closed or its connection replaced. Strand.
+    static boost::asio::awaitable<void> connect(std::shared_ptr<client_impl> self, connect_target target);
 
     void notify(outgoing_message notification);
 
@@ -63,8 +73,8 @@ public:
     /// Replaces the connection with one over the given stream. Thread-safe.
     void attach(any_stream stream);
 
-    /// Closes the connection, and ends the calls that wait before they are sent again.
-    /// Thread-safe.
+    /// Closes the connection, stops reconnecting, and ends the calls that wait before they are
+    /// sent again. Thread-safe.
     void close();
 
     const boost::asio::any_io_executor &executor() const noexcept { return executor_; }
@@ -91,7 +101,23 @@ public:
 private:
     friend struct client_test_access;
 
-    static void replace_session(const std::shared_ptr<client_impl> &self, any_stream stream);
+    /// Connects a socket to the target, resolving the target first if it is a host. Strand.
+    static boost::asio::awaitable<any_stream> open(boost::asio::any_io_executor strand, connect_target target);
+
+    /// Makes the connection over the stream the client's, replacing the one it has, and stops
+    /// reconnecting. Once the connection fails, the client connects to `target` again, if one
+    /// is given and the options say so. Strand.
+    static void replace_session(const std::shared_ptr<client_impl> &self, any_stream stream,
+                                std::optional<connect_target> target);
+
+    /// Connects to the target again, after a wait that grows with every attempt that fails,
+    /// until a connection is made, or stop_reconnecting() is called. Strand.
+    static boost::asio::awaitable<void> reconnect(std::shared_ptr<client_impl> self, connect_target target,
+                                                  std::uint64_t generation);
+
+    /// Ends reconnecting, and keeps the current connection from being made again once it
+    /// fails. Strand.
+    void stop_reconnecting();
 
     const boost::asio::any_io_executor executor_;
     const boost::asio::any_io_executor strand_;
@@ -106,6 +132,11 @@ private:
 
     // Accessed on strand_ only.
     std::shared_ptr<session> session_;
+    // Counts stop_reconnecting(). A failed connection is made again only if it has not run
+    // since the connection was made.
+    std::uint64_t generation_ = 0;
+    // Ends the coroutine that reconnects, while one runs.
+    std::shared_ptr<boost::asio::cancellation_signal> reconnecting_;
     std::uint64_t closes_ = 0;
     std::unordered_set<call_state *> retrying_;
 };
@@ -153,14 +184,17 @@ public:
     void add_procedure(const procedure<Name, Result(Args...), Properties...> &proc,
                        const boost::asio::any_io_executor &executor, Handler handler);
 
-    /// Connects to a server, replacing an existing connection.
+    /// Connects to a server, replacing an existing connection. With options::reconnect, the
+    /// client connects to the server again whenever the connection fails. If this connection
+    /// cannot be made, the operation fails, and the client does not try again on its own.
     ///
     /// Completion signature: void(std::exception_ptr).
     template<typename Token = boost::asio::default_completion_token_t<executor_type>>
     auto async_connect(const boost::asio::ip::tcp::endpoint &endpoint, Token &&token = {});
 
     /// Resolves host and service (a port number or service name), then connects to the first
-    /// endpoint that accepts the connection.
+    /// endpoint that accepts the connection. With options::reconnect, the client resolves them
+    /// again for each attempt to connect again.
     ///
     /// Completion signature: void(std::exception_ptr).
     template<typename Token = boost::asio::default_completion_token_t<executor_type>>
@@ -214,7 +248,7 @@ public:
     void notify(invocation<Result> call);
 
     /// Closes the connection. Pending calls fail with boost::asio::error::operation_aborted,
-    /// and so do the calls that wait before they are sent again.
+    /// and so do the calls that wait before they are sent again. The client stops reconnecting.
     void close();
 
     executor_type get_executor() const noexcept;
@@ -248,8 +282,8 @@ auto client::async_connect(const boost::asio::ip::tcp::endpoint &endpoint, Token
 template<typename Token>
 auto client::async_connect(std::string host, std::string service, Token &&token) {
     impl_->freeze_handlers();
-    return boost::asio::co_spawn(impl_->strand(),
-                                 detail::client_impl::connect(impl_, std::move(host), std::move(service)),
+    detail::host_and_service target{.host = std::move(host), .service = std::move(service)};
+    return boost::asio::co_spawn(impl_->strand(), detail::client_impl::connect(impl_, std::move(target)),
                                  std::forward<Token>(token));
 }
 

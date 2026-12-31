@@ -38,10 +38,17 @@ struct options {
     /// does not come back. Zero is treated as 1.
     std::size_t max_attempts = 1;
 
-    /// The wait before a call is sent again for the first time. Each further wait is twice as
-    /// long as the one before, up to `max_retry_delay`. Each wait is shortened by a random part
-    /// of up to half its length, so that clients which failed at the same time do not all try
-    /// again at the same time.
+    /// Whether a client connects again when its connection fails, until the client is closed,
+    /// connects elsewhere, or is given a stream. It waits before each attempt, as `retry_delay`
+    /// describes. Only a connection made with `client::async_connect()` is made again: to the
+    /// same endpoint, or to the same host and service, resolved again. Meanwhile, calls fail
+    /// with `error::not_connected`, which `max_attempts` lets them wait out.
+    bool reconnect = false;
+
+    /// The wait before a call is sent again for the first time, and before a client connects
+    /// again for the first time. Each further wait is twice as long as the one before, up to
+    /// `max_retry_delay`. Each wait is shortened by a random part of up to half its length, so
+    /// that clients which failed at the same time do not all try again at the same time.
     std::chrono::milliseconds retry_delay{100};
 
     /// The longest wait between two attempts.

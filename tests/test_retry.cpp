@@ -19,6 +19,7 @@
 #include <chrono>
 #include <cstddef>
 #include <exception>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <tuple>
@@ -274,4 +275,91 @@ TEST_CASE("calls that are not idempotent fail with their connection", "[retry]")
             std::get<0>(run(io, client.async_call(slow_unmarked(300), asio::as_tuple(asio::use_awaitable))));
     CHECK(code_of(ex) == remote::condition::retryable);
     CHECK(code_of(ex) != remote::condition::not_executed);
+}
+
+TEST_CASE("clients connect again when their connection fails", "[reconnect]") {
+    asio::io_context io;
+    auto first = std::make_unique<test_server>(io, loopback());
+    const auto endpoint = first->endpoint();
+    remote::client client{io.get_executor(),
+                          remote::options{.reconnect = true, .retry_delay = 10ms, .max_retry_delay = 20ms}};
+    run(io, client.async_connect(endpoint, asio::use_awaitable));
+    CHECK(run(io, client.async_call(add(1, 2), asio::use_awaitable)) == 3);
+
+    // The server goes away, and the client cannot connect for a while.
+    first->stop();
+    run(io, sleep_for(100ms));
+    first.reset();
+
+    // Another server on the same port. Calls fail with not_connected until the client has
+    // connected to it.
+    const test_server second{io, endpoint};
+    const int sum = run(io, [&]() -> asio::awaitable<int> {
+        for (;;) {
+            const auto [ex, value] = co_await client.async_call(add(3, 4), asio::as_tuple(asio::use_awaitable));
+            if (!ex) {
+                co_return value;
+            }
+            co_await sleep_for(5ms);
+        }
+    }());
+    CHECK(sum == 7);
+}
+
+TEST_CASE("closing a client stops it from connecting again", "[reconnect]") {
+    asio::io_context io;
+    auto server = std::make_unique<test_server>(io, loopback());
+    remote::client client{io.get_executor(),
+                          remote::options{.reconnect = true, .retry_delay = 10ms, .max_retry_delay = 20ms}};
+    run(io, client.async_connect(server->endpoint(), asio::use_awaitable));
+
+    server->stop();
+    run(io, sleep_for(50ms));   // the client tries to connect again, and fails
+    server.reset();
+
+    client.close();
+    CHECK(run_out_of_work(io));
+}
+
+TEST_CASE("clients do not connect again over streams they were given", "[reconnect]") {
+    asio::io_context io;
+    remote::server server{io.get_executor()};
+    server.add_procedure(add, [](int a, int b) { return a + b; });
+    server.start();
+    remote::client client{io.get_executor(),
+                          remote::options{.reconnect = true, .retry_delay = 10ms, .max_retry_delay = 20ms}};
+    auto [client_end, server_end] = remote::make_pipe(io.get_executor());
+    server.serve(std::move(server_end));
+    client.attach(std::move(client_end));
+    CHECK(run(io, client.async_call(add(1, 2), asio::use_awaitable)) == 3);
+
+    // The client cannot make the pipe again, so nothing is left to do once it has closed.
+    server.stop();
+    CHECK(run_out_of_work(io));
+    const std::exception_ptr ex =
+            std::get<0>(run(io, client.async_call(add(1, 2), asio::as_tuple(asio::use_awaitable))));
+    CHECK(code_of(ex) == remote::error::not_connected);
+}
+
+TEST_CASE("idempotent calls are sent again over the new connection", "[retry][reconnect]") {
+    asio::io_context io;
+    auto first = std::make_unique<test_server>(io, loopback());
+    const auto endpoint = first->endpoint();
+    remote::client client{io.get_executor(), remote::options{.max_attempts = 1000,
+                                                             .reconnect = true,
+                                                             .retry_delay = 5ms,
+                                                             .max_retry_delay = 10ms}};
+    run(io, client.async_connect(endpoint, asio::use_awaitable));
+
+    // The connection fails while the call waits for its response. The call waits out the time
+    // without a connection, and is sent again once the client has connected to another server.
+    std::unique_ptr<test_server> second;
+    asio::co_spawn(io, [&]() -> asio::awaitable<void> {
+        co_await sleep_for(50ms);
+        first->stop();
+        co_await sleep_for(50ms);
+        first.reset();
+        second = std::make_unique<test_server>(io, endpoint);
+    }, asio::detached);
+    CHECK(run(io, client.async_call(slow(300), asio::use_awaitable)) == 1);   // the second server's first run
 }
