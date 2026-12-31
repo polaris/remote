@@ -37,6 +37,11 @@ endif()
 if(REMOTE_SANITIZERS)
     target_compile_options(remote_project_options INTERFACE -fsanitize=${REMOTE_SANITIZERS} -fno-omit-frame-pointer)
     target_link_options(remote_project_options INTERFACE -fsanitize=${REMOTE_SANITIZERS})
+    # By default, UBSan reports undefined behavior and goes on, so a test that runs into it
+    # still passes. Stopping makes the test fail.
+    if(REMOTE_SANITIZERS MATCHES "undefined")
+        target_compile_options(remote_project_options INTERFACE -fno-sanitize-recover=undefined)
+    endif()
     # Asio keeps small blocks that are freed in a cache of the thread, for reuse. A sanitizer
     # would not see them freed, so it could not report their use after free.
     target_compile_definitions(remote_project_options INTERFACE BOOST_ASIO_DISABLE_SMALL_BLOCK_RECYCLING)

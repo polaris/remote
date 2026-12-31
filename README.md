@@ -473,7 +473,7 @@ cmake --build build/tsan
 cd build/tsan && TSAN_OPTIONS=halt_on_error=1 ctest --output-on-failure
 ```
 
-`halt_on_error=1` stops at the first data race. Without it, ThreadSanitizer reports the race and continues, and the corrupted state can hang the test instead of failing it. For `address,undefined`, use a second build directory.
+`halt_on_error=1` stops at the first data race. Without it, ThreadSanitizer reports the race and continues, and the corrupted state can hang the test instead of failing it. For `address,undefined`, use a second build directory. UndefinedBehaviorSanitizer would also report and continue, so the build stops it at the first finding with `-fno-sanitize-recover=undefined`.
 
 Sanitizer builds define `BOOST_ASIO_DISABLE_SMALL_BLOCK_RECYCLING`. Asio otherwise keeps small blocks that are freed in a cache of the thread, for reuse, and AddressSanitizer would not see them freed.
 
