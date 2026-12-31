@@ -74,7 +74,7 @@ public:
     /// not run the handler.
     ///
     /// A procedure whose name starts with "remote." does not compile here: such names belong to
-    /// the library.
+    /// the library, which serves remote::procedures under one of them.
     ///
     /// Must be called before start(). Throws std::logic_error if the server has been started
     /// or a procedure with the same name is already registered.

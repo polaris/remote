@@ -58,6 +58,7 @@ add_library(remote
         src/connection.cpp
         src/context.cpp
         src/error.cpp
+        src/introspection.cpp
         src/peer.cpp
         src/pipe.cpp
         src/protocol.cpp

@@ -125,9 +125,9 @@ consteval bool unique_names(std::initializer_list<std::string_view> names) {
     return true;
 }
 
-/// Whether a name belongs to the library: one that starts with "remote.", like those of the
-/// messages that cancel calls and carry streams. Nobody else can register a handler under such
-/// a name.
+/// Whether a name belongs to the library: one that starts with "remote.", like that of
+/// remote::procedures and those of the messages that cancel calls and carry streams. Nobody
+/// else can register a handler under such a name.
 constexpr bool reserved_name(std::string_view name) noexcept {
     return name.starts_with("remote.");
 }

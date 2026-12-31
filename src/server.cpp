@@ -63,6 +63,7 @@ public:
         }
         // From here on, the handlers do not change, and every session reads them. started_ is
         // set last: serve() may be called on another thread once it sees started_.
+        add_builtin_handlers(handlers_);
         shared_handlers_ = std::make_shared<const handler_table>(std::move(handlers_));
         started_ = true;
         if (acceptor_) {

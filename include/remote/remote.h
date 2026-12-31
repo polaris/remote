@@ -5,6 +5,7 @@
 #include "context.h"
 #include "error.h"
 #include "generator.h"
+#include "introspection.h"
 #include "options.h"
 #include "peer.h"
 #include "pipe.h"

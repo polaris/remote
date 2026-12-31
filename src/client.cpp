@@ -55,6 +55,7 @@ void client_impl::add_handler(std::string_view name, procedure_handler &&handler
 void client_impl::freeze_handlers() {
     const std::scoped_lock lock{handlers_mutex_};
     if (!shared_handlers_) {
+        add_builtin_handlers(handlers_);
         shared_handlers_ = std::make_shared<const handler_table>(std::move(handlers_));
     }
 }

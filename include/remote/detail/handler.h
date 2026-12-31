@@ -108,6 +108,11 @@ struct transparent_string_hash {
 /// connection, then shared, unchanged, by every connection of that side.
 using handler_table = std::unordered_map<std::string, procedure_handler, transparent_string_hash, std::equal_to<>>;
 
+/// Adds the handlers of the procedures that every side serves, such as remote::procedures, to
+/// the handlers of a side. Called once the side has registered its own: remote::procedures
+/// lists them as they are then.
+void add_builtin_handlers(handler_table &handlers);
+
 template<typename Tuple>
 Tuple convert_arguments(const msgpack::object &params) {
     constexpr auto arity = std::tuple_size_v<Tuple>;

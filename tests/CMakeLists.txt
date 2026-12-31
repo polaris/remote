@@ -4,6 +4,7 @@ add_executable(remote_tests
         test_client_server.cpp
         test_error.cpp
         test_generator.cpp
+        test_introspection.cpp
         test_procedure.cpp
         test_protocol.cpp
         test_retry.cpp

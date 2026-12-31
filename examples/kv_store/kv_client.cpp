@@ -4,10 +4,12 @@
 //     kv_client <host> <port> get <key>
 //     kv_client <host> <port> erase <key>
 //     kv_client <host> <port> keys
+//     kv_client <host> <port> procedures
 
 #include "kv_api.h"
 
 #include <remote/client.h>
+#include <remote/introspection.h>
 
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/io_context.hpp>
@@ -23,7 +25,8 @@ int usage() {
     std::cerr << "usage: kv_client <host> <port> put <key> <value>\n"
                  "       kv_client <host> <port> get <key>\n"
                  "       kv_client <host> <port> erase <key>\n"
-                 "       kv_client <host> <port> keys\n";
+                 "       kv_client <host> <port> keys\n"
+                 "       kv_client <host> <port> procedures\n";
     return 2;
 }
 
@@ -51,6 +54,11 @@ boost::asio::awaitable<int> run(remote::client &client, std::span<const std::str
     } else if (command == "keys" && args.size() == 3) {
         for (const auto &key : co_await client.async_call(kv::keys())) {
             std::cout << key << '\n';
+        }
+    } else if (command == "procedures" && args.size() == 3) {
+        // Every server serves remote::procedures; kv_api.h need not declare it.
+        for (const auto &name : co_await client.async_call(remote::procedures())) {
+            std::cout << name << '\n';
         }
     } else {
         co_return usage();

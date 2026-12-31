@@ -27,6 +27,7 @@ int sum = co_await client.async_call(add(1, 2));
 - **Streaming results.** A procedure can return `remote::stream<T>`. Its handler yields the items with `co_yield`, and the caller reads them as they arrive. The reader sets the pace, so a fast producer cannot flood a slow reader.
 - **Pipelining.** Many calls can be in flight on one connection at the same time.
 - **Calls in both directions.** A client can serve procedures as well, and a handler can call the other side of its connection, for example to notify subscribers.
+- **Introspection.** Every client and server serves `remote::procedures`, which lists the procedures that it serves.
 - **Any byte stream.** TCP out of the box; Unix domain sockets, TLS streams and in-memory pipes through `server::serve` and `client::attach`.
 - **Interoperable.** The wire format is plain msgpack-rpc, so implementations in other languages can talk to it.
 - **Robust against bad input.** A malformed or oversized message closes only the offending connection.
@@ -207,6 +208,25 @@ for (const remote::peer &subscriber : subscribers) {
 
 A peer has `async_call`, `open` and `notify`, like the client. It does not keep its connection alive: once the connection is closed, calls through the peer fail with `remote::error::not_connected`. A handler that calls the other side must await the result with `co_await` instead of blocking on it, because the response arrives on the strand that runs the handler.
 
+### Listing procedures
+
+Every client and server serves `remote::procedures` without being asked to. It returns the names of the procedures that its side serves, sorted, its own name included. So a tool can find out what a server offers, and a server can ask a client through the client's peer:
+
+```cpp
+std::vector<std::string> names = co_await client.async_call(remote::procedures());
+```
+
+```console
+$ ./kv_client localhost 7070 procedures
+kv.erase
+kv.get
+kv.keys
+kv.put
+remote.procedures
+```
+
+The library serves it like any other procedure: once a side has registered its own procedures, the library registers a handler that returns their names, in the same way as `add_procedure` does. Names that start with `remote.` belong to the library, so `add_procedure` does not compile for a procedure with such a name.
+
 ### Streams
 
 A procedure that returns `remote::stream<T>` produces a sequence of items instead of one result. Its handler returns a `remote::generator<T>`, a coroutine that yields the items with `co_yield`. The caller opens the stream with `open` and reads the items with `async_next`, which completes without an item once the stream has ended:
@@ -381,13 +401,15 @@ notification  [2, method, params]
 
 On failure, the server sends `[code, message]` as the error object, where `code` is a value of `remote::error`. The client accepts any error object; errors from other msgpack-rpc implementations are reported as `procedure_failed`.
 
-Method names that start with `remote.` are reserved for extensions, and `add_procedure` does not compile for a procedure with such a name. The extensions are notifications, so that other implementations can ignore them:
+Method names that start with `remote.` are reserved for extensions, and `add_procedure` does not compile for a procedure with such a name. Those that calls and streams rely on are notifications, so that other implementations can ignore them:
 
 ```
 remote.cancel  [msgid]          the caller no longer waits for the response to msgid
 remote.credit  [msgid, count]   the reader of stream msgid has room for count more items
 remote.item    [msgid, value]   the next item of stream msgid
 ```
+
+`remote.procedures` is a request without params. Every client and server answers it with the names of the procedures that it serves, as an array of strings. An implementation that does not know it answers with an error, as for any method that it does not serve.
 
 A stream is a request whose response ends it. The caller sends `remote.credit` with the window right after the request, and more as it takes items, in batches of at least half the window. The other side sends at most as many `remote.item` notifications as it has been granted, then the response: nil as its result when the stream is complete, or an error. Items beyond the credit fail the stream with `protocol_error`, and the reader cancels it.
 
