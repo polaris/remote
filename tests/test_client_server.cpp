@@ -1462,6 +1462,47 @@ TEST_CASE("a connection that ends for an exception tells which", "[server][bidi]
     CHECK(callback_outcome == expected);
 }
 
+TEST_CASE("a connection whose stream throws when a read starts tells why it ended", "[server][bidi]") {
+    std::exception_ptr exception;
+    boost::system::error_code expected;
+    SECTION("out of memory") {
+        exception = std::make_exception_ptr(std::bad_alloc{});
+        expected = make_error_code(boost::system::errc::not_enough_memory);
+    }
+    SECTION("an exception that streams do not throw") {
+        exception = std::make_exception_ptr(std::runtime_error{"not a stream's error"});
+        expected = make_error_code(boost::system::errc::io_error);
+    }
+
+    asio::io_context io;
+    remote::server server{io.get_executor()};
+    std::optional<boost::system::error_code> callback_outcome;
+    server.add_procedure(api::greet, [&callback_outcome](remote::context &ctx) {
+        return call_back_recording(ctx.peer(), &callback_outcome);
+    });
+    server.start();
+    auto [ours, theirs] = remote::make_pipe(io.get_executor());
+    // The server's first read brings the call of greet, which calls back. Its second read throws
+    // when it is started, after the reader's coroutine has suspended, outside its body.
+    server.serve(throwing_reads{std::move(theirs), 1, exception});
+
+    const auto call = api::greet();
+    const msgpack::sbuffer request = remote::detail::pack_request(0, call.method(), call.params());
+    asio::co_spawn(
+            io,
+            [&]() -> asio::awaitable<void> {
+                co_await asio::async_write(ours, asio::buffer(request.data(), request.size()),
+                                           asio::as_tuple(asio::use_awaitable));
+            },
+            asio::detached);
+    while (io.poll() != 0) {
+    }
+
+    // The exception did not leave poll(). The connection ended, and the server's call on it
+    // fails with the error code for the exception.
+    CHECK(callback_outcome == expected);
+}
+
 TEST_CASE_METHOD(fixture, "stopping a server gracefully lets the calls in flight finish", "[server][stop]") {
     connect();
     std::optional<int> result;

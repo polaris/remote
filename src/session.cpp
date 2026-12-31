@@ -92,10 +92,11 @@ boost::asio::awaitable<boost::system::error_code> session::run(std::shared_ptr<s
             self->dispatch(co_await self->conn_->receive());
         }
     } catch (...) {
-        // Mostly a system_error. Receiving and dispatching also allocate, and dispatching may
-        // start a write, which a stream may throw from. An exception from starting a read does
-        // not get here: Asio starts the read once the coroutine is suspended, outside its body,
-        // so the exception leaves the io_context's run().
+        // Mostly a system_error, from receiving or dispatching, such as too_many_refusals. Both
+        // also allocate. A stream's exception from starting a read or a write does not get here:
+        // any_stream completes the operation with the error code for it instead, since Asio
+        // starts the read once this coroutine has suspended, outside its body, where the
+        // exception would leave the io_context's run().
         reason = error_code_for(std::current_exception());
     }
     // A write that failed closed the connection, and the reader failed only because of that.

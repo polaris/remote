@@ -82,4 +82,40 @@ private:
     std::exception_ptr exception_;
 };
 
+// One end of a pipe whose reads, after the first few, throw when they are started, as the writes
+// of throwing_writes do.
+class throwing_reads {
+public:
+    using executor_type = remote::pipe_stream::executor_type;
+
+    throwing_reads(remote::pipe_stream end, int good_reads, const std::exception_ptr &exception)
+            : end_{std::move(end)}
+            , good_reads_{good_reads}
+            , exception_{exception} {
+    }
+
+    executor_type get_executor() const noexcept { return end_.get_executor(); }
+
+    template<typename MutableBufferSequence, typename Token>
+    auto async_read_some(const MutableBufferSequence &buffers, Token &&token) {
+        if (good_reads_ == 0) {
+            std::rethrow_exception(exception_);
+        }
+        --good_reads_;
+        return end_.async_read_some(buffers, std::forward<Token>(token));
+    }
+
+    template<typename ConstBufferSequence, typename Token>
+    auto async_write_some(const ConstBufferSequence &buffers, Token &&token) {
+        return end_.async_write_some(buffers, std::forward<Token>(token));
+    }
+
+    void close(boost::system::error_code &ec) noexcept { end_.close(ec); }
+
+private:
+    remote::pipe_stream end_;
+    int good_reads_;
+    std::exception_ptr exception_;
+};
+
 #endif //REMOTE_TESTS_FAULTY_STREAMS_H

@@ -7,12 +7,14 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <boost/asio/as_tuple.hpp>
+#include <boost/asio/bind_allocator.hpp>
 #include <boost/asio/bind_cancellation_slot.hpp>
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/cancellation_signal.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/experimental/awaitable_operators.hpp>
+#include <boost/asio/handler_continuation_hook.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/local/stream_protocol.hpp>
@@ -36,6 +38,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 
 #include <msgpack.hpp>
@@ -233,6 +236,116 @@ TEST_CASE("an exception that ends a connection is told by its error code", "[tra
     CHECK(error_code_for(std::make_exception_ptr(std::bad_alloc{})) == boost::system::errc::not_enough_memory);
     CHECK(error_code_for(std::make_exception_ptr(std::runtime_error{"not a stream's error"}))
           == boost::system::errc::io_error);
+}
+
+TEST_CASE("an operation that a stream throws from when it starts completes with the error code for that",
+          "[transport]") {
+    asio::io_context io;
+    const auto exception = std::make_exception_ptr(std::bad_alloc{});
+    std::array<char, 4> bytes{};
+    std::optional<boost::system::error_code> outcome;
+    const auto record = [&outcome](const boost::system::error_code &ec, std::size_t transferred) {
+        CHECK(transferred == 0);
+        outcome = ec;
+    };
+    SECTION("a read") {
+        auto [ours, theirs] = remote::make_pipe(io.get_executor());
+        remote::detail::any_stream stream{throwing_reads{std::move(ours), 0, exception}};
+        stream.async_read_some(asio::buffer(bytes), record);
+        // Not inside the function that started it.
+        CHECK(!outcome);
+        io.run();
+    }
+    SECTION("a write") {
+        auto [ours, theirs] = remote::make_pipe(io.get_executor());
+        remote::detail::any_stream stream{throwing_writes{std::move(ours), 0, exception}};
+        stream.async_write_some(asio::buffer(bytes), record);
+        CHECK(!outcome);
+        io.run();
+    }
+    CHECK(outcome == boost::system::errc::not_enough_memory);
+}
+
+namespace {
+
+// A handler that continues an operation, as the next step of a composed operation does.
+struct continuation {
+    void operator()(const boost::system::error_code & /*ec*/, std::size_t /*transferred*/) const {}
+};
+
+bool asio_handler_is_continuation(continuation * /*handler*/) {
+    return true;
+}
+
+}   // namespace
+
+TEST_CASE("a watched handler continues what the handler inside continues", "[transport]") {
+    using boost::asio::asio_handler_is_continuation;
+    bool taken = false;
+    remote::detail::watched_handler<continuation> continuing{continuation{}, taken};
+    CHECK(asio_handler_is_continuation(&continuing));
+    const auto first = [](const boost::system::error_code & /*ec*/, std::size_t /*transferred*/) {};
+    remote::detail::watched_handler<std::decay_t<decltype(first)>> starting{first, taken};
+    CHECK(!asio_handler_is_continuation(&starting));
+    CHECK(!taken);
+}
+
+namespace {
+
+// An allocator whose first allocation fails, as allocations do once memory runs out. Its copies
+// count together.
+template<typename T>
+struct first_allocation_fails {
+    using value_type = T;
+
+    explicit first_allocation_fails(int *count) noexcept
+            : allocations{count} {
+    }
+
+    template<typename U>
+    first_allocation_fails(const first_allocation_fails<U> &other) noexcept   // implicit, like that of std::allocator
+            : allocations{other.allocations} {
+    }
+
+    T *allocate(std::size_t n) {
+        if ((*allocations)++ == 0) {
+            throw std::bad_alloc{};
+        }
+        return std::allocator<T>{}.allocate(n);
+    }
+
+    void deallocate(T *p, std::size_t n) noexcept { std::allocator<T>{}.deallocate(p, n); }
+
+    template<typename U>
+    bool operator==(const first_allocation_fails<U> &other) const noexcept {
+        return allocations == other.allocations;
+    }
+
+    int *allocations;
+};
+
+}   // namespace
+
+TEST_CASE("a socket operation that cannot allocate completes with not_enough_memory", "[transport]") {
+    asio::io_context io;
+    asio::ip::tcp::acceptor acceptor{io, {asio::ip::address_v4::loopback(), 0}};
+    asio::ip::tcp::socket peer{io};
+    peer.connect(acceptor.local_endpoint());
+    remote::detail::any_stream stream{acceptor.accept()};
+
+    // The socket allocates the read with the handler's allocator, which fails, before it takes
+    // the handler.
+    int allocations = 0;
+    std::array<char, 4> bytes{};
+    std::optional<boost::system::error_code> outcome;
+    stream.async_read_some(asio::buffer(bytes),
+                           asio::bind_allocator(first_allocation_fails<void>{&allocations},
+                                                [&outcome](const boost::system::error_code &ec, std::size_t) {
+                                                    outcome = ec;
+                                                }));
+    CHECK(!outcome);
+    io.run();
+    CHECK(outcome == boost::system::errc::not_enough_memory);
 }
 
 TEST_CASE("waiting pipe operations can be cancelled", "[transport]") {

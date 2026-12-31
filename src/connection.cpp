@@ -6,12 +6,9 @@
 #include <boost/asio/buffer.hpp>
 #include <boost/asio/deferred.hpp>
 #include <boost/asio/write.hpp>
-#include <boost/system/errc.hpp>
 #include <boost/system/system_error.hpp>
 
 #include <algorithm>
-#include <exception>
-#include <new>
 #include <span>
 #include <utility>
 
@@ -61,18 +58,6 @@ msgpack::unpack_limit limits_for(const options &opts) {
 }
 
 }   // namespace
-
-boost::system::error_code error_code_for(const std::exception_ptr &ex) noexcept {
-    try {
-        std::rethrow_exception(ex);
-    } catch (const boost::system::system_error &error) {
-        return error.code();
-    } catch (const std::bad_alloc &) {
-        return make_error_code(boost::system::errc::not_enough_memory);
-    } catch (...) {
-        return make_error_code(boost::system::errc::io_error);
-    }
-}
 
 connection::connection(any_stream stream, boost::asio::any_io_executor strand, const options &opts)
         : stream_{std::move(stream)}
