@@ -143,14 +143,14 @@
     },
     {
       "file": "src/session.cpp",
-      "line": 355,
+      "line": 356,
       "pattern": "void session::start_call\\(",
       "title": "11b · session::start_call",
       "description": "**Worauf achten**\n- `start_call` setzt die Frist, zieht eine freie msgid, packt den Kopf, trägt die **Adresse** des `pending_call` in `calls_` ein und sendet. Außer dem Eintrag in der Tabelle wird für den Aufruf nichts angelegt.\n- `wake_reader()`: Eine Sitzung, die am Limit eingehender Aufrufe nicht mehr liest, muss jetzt weiterlesen. Nur sie kann die Antwort liefern (Station 29)."
     },
     {
       "file": "src/session.cpp",
-      "line": 490,
+      "line": 500,
       "pattern": "std::uint32_t session::allocate_msgid\\(\\) \\{",
       "title": "11c · allocate_msgid: eine freie Nachrichten-ID",
       "description": "`allocate_msgid` zählt hoch und überspringt jede ID, die noch in `calls_` steht.\n\n**Ausprobieren:** Setze hier einen Haltepunkt und starte den Test. Der zweite Aufruf versucht msgid 7, findet sie belegt und nimmt 8.\n\n>> ./build/Debug/tests/remote_tests \"calls skip message IDs that are still in use\"\n\n**Frage:** Warum genügt es nicht, die msgid einfach hochzuzählen?\n\n*Im Handbuch: Kapitel 6 „Die Sitzung“: „Einen Aufruf starten“. Kapitel 7 „Der Client und seine Aufrufe“. Kapitel 16 „Entscheidungen und Funde“: E16, E17, F2.*"
@@ -164,24 +164,31 @@
     },
     {
       "file": "src/connection.cpp",
-      "line": 117,
+      "line": 103,
       "pattern": "void connection::send\\(",
       "title": "13 · connection::send",
       "description": "*Antwort zu 12:* `now + timeout` wandelt `timeout` in die Einheit der Uhr um, meist Nanosekunden. Schon diese Umwandlung kann überlaufen, und Überlauf bei vorzeichenbehafteten Ganzzahlen ist undefiniertes Verhalten. Hinterher prüfen geht also nicht. Der Vergleich in Millisekunden rechnet nur mit Werten, die sicher passen.\n\n---\n\nAuf einem Strom darf nur ein Schreibvorgang gleichzeitig laufen, sonst vermischen sich die Bytes zweier Nachrichten. Solange einer läuft, sammelt `send()` weitere Nachrichten in `queue_`."
     },
     {
       "file": "src/connection.cpp",
-      "line": 127,
+      "line": 113,
       "pattern": "void connection::write_queued\\(\\) \\{",
       "title": "13b · write_queued: sammelndes Schreiben",
       "description": "**Worauf achten**\n- `write_queued` nimmt **alles**, was sich angesammelt hat, und schreibt es mit einem `async_write` über viele Puffer: Kopf, Nutzlast, geteilte Nutzlast, für jede Nachricht. Das ist ein sammelndes Schreiben (Gather-Write). Kopiert wird dabei nichts.\n- Der Completion Handler ist an den Strand gebunden (`bind_executor`), denn der Strom kann einen anderen Executor haben, etwa eine Pipe. Er hält per `shared_from_this()` die Verbindung am Leben."
     },
     {
       "file": "src/connection.cpp",
-      "line": 152,
+      "line": 148,
       "pattern": "void connection::written\\(",
       "title": "13c · written",
-      "description": "Die Nachrichten bleiben in `writing_`, bis das Schreiben fertig ist. Sie besitzen die Bytes, auf die die Puffer zeigen, und ihre Anwesenheit zeigt `send()`, dass geschrieben wird. Erst `written` gibt sie frei und damit alles, was ihr `keep_alive` hält.\n\nScheitert ein Schreibvorgang, während die Verbindung offen ist, merkt sich `written` den Fehler in `write_error_` und schließt. Die Leseschleife meldet ihn dann den wartenden Aufrufen, statt des `operation_aborted`, mit dem ihr Lesen nur deshalb endete (Station 18).\n\n**Frage:** Was bringt das sammelnde Schreiben bei vielen gleichzeitigen Aufrufen, und warum ändert es bei Aufrufen, die einer nach dem anderen kommen, nichts?\n\n*Im Handbuch: Kapitel 5 „Die Verbindung“: „Alles auf einmal schreiben“. Kapitel 12 „Lebensdauer und Speicher“. Kapitel 15 „Build, Tests und Werkzeuge“: „Benchmark“. Kapitel 16 „Entscheidungen und Funde“: E13.*"
+      "description": "Die Nachrichten bleiben in `writing_`, bis das Schreiben fertig ist. Sie besitzen die Bytes, auf die die Puffer zeigen, und ihre Anwesenheit zeigt `send()`, dass geschrieben wird. Erst `written` gibt sie frei und damit alles, was ihr `keep_alive` hält."
+    },
+    {
+      "file": "src/connection.cpp",
+      "line": 161,
+      "pattern": "void connection::fail\\(",
+      "title": "13d · fail",
+      "description": "Scheitert ein Schreibvorgang, während die Verbindung offen ist, merkt sich `fail` den Fehler in `write_error_` und schließt. Die Leseschleife meldet ihn dann den wartenden Aufrufen, statt des `operation_aborted`, mit dem ihr Lesen nur deshalb endete (Station 18).\n\nStartet ein Schreibvorgang gar nicht, etwa weil die Puffer keinen Speicher bekommen, fängt `write_queued` die Ausnahme und endet ebenso in `fail`. Weitergeben darf es sie nicht: Es läuft oft in der Coroutine, die einen Aufruf bedient, und die verwirft Ausnahmen. Bis nach 0.4.0 blieb `writing_` dann gefüllt, und die Verbindung schrieb nie wieder (F43).\n\n**Frage:** Was bringt das sammelnde Schreiben bei vielen gleichzeitigen Aufrufen, und warum ändert es bei Aufrufen, die einer nach dem anderen kommen, nichts?\n\n*Im Handbuch: Kapitel 5 „Die Verbindung“: „Alles auf einmal schreiben“. Kapitel 12 „Lebensdauer und Speicher“. Kapitel 15 „Build, Tests und Werkzeuge“: „Benchmark“. Kapitel 16 „Entscheidungen und Funde“: E13, F43.*"
     },
     {
       "file": "src/server.cpp",
@@ -199,28 +206,28 @@
     },
     {
       "file": "src/connection.cpp",
-      "line": 77,
+      "line": 63,
       "pattern": "connection::connection\\(",
       "title": "15 · Die Verbindung entsteht",
       "description": "*Antwort zu 14:* Weil diese Daten zu keinem einzelnen Strand gehören. Sitzungen enden auf ihren eigenen Strands und tragen sich dort aus, `serve()` darf von jedem Thread kommen, `stop()` und `async_stop()` ebenso. Alles über einen Strand zu leiten, hieße, jedes Ende einer Verbindung erst dorthin zu schicken. Der Mutex wird nur kurz genommen: beim Annehmen, beim Ende einer Verbindung und beim Stoppen.\n\n---\n\nDer Konstruktor gibt dem Unpacker zwei Dinge mit: eine Funktion, die für große Werte entscheidet, ob sie kopiert werden, und die Grenzen. Beide stehen weiter oben in der Datei, ebenso die Größe eines Lesevorgangs, `read_size`.\n\nDie Verbindung bekommt einen `any_stream` und den Strand ihrer Sitzung. Ob darunter TCP, ein Unix-Socket, TLS oder eine Pipe liegt, sieht sie nicht."
     },
     {
       "file": "src/connection.cpp",
-      "line": 42,
+      "line": 40,
       "pattern": "bool reference_large_payloads\\(",
       "title": "15b · Referenzen in den Lesepuffer",
       "description": "Strings, Binärdaten und Erweiterungen ab 64 KiB werden nicht in die Zone kopiert, sondern bleiben im Lesepuffer, und die Zone hält den Puffer fest. Kleine Werte werden kopiert, damit eine Anfrage von ein paar Bytes keinen 64-KiB-Puffer festhält."
     },
     {
       "file": "src/connection.cpp",
-      "line": 53,
+      "line": 51,
       "pattern": "msgpack::unpack_limit limits_for\\(",
       "title": "15c · Grenzen gegen Speicherangriffe",
       "description": "msgpack reserviert Speicher für alle Elemente eines Arrays, sobald es den Kopf liest. Ohne Grenze könnten ein paar Bytes Gigabytes anfordern. `max_elements` begrenzt das, das Minimum 4 sorgt dafür, dass gültige Nachrichten nie abgelehnt werden, und `max_depth` erlaubt 32 Ebenen der Verschachtelung.\n\n**Vorsicht:** msgpack prüft die Grenzen für str, bin und ext nur bei kopierten Werten. Referenzierte Werte bremst erst die Byte-Zählung in `receive()` (Station 16). Beide Mechanismen zusammen ergeben die Grenze.\n\n**Frage:** Warum ist `max_elements` nach unten auf 4 begrenzt?\n\n*Im Handbuch: Kapitel 5 „Die Verbindung“: „Der Konstruktor“, „Grenzen“, „Referenzen in den Lesepuffer“. Kapitel 16 „Entscheidungen und Funde“: E11, E12, F1, F3, F13.*"
     },
     {
       "file": "src/connection.cpp",
-      "line": 84,
+      "line": 70,
       "pattern": "boost::asio::awaitable<msgpack::object_handle> connection::receive\\(\\)",
       "title": "16 · receive: Nachrichten aus dem Bytestrom",
       "description": "*Antwort zu 15:* Weil schon eine Nachricht von msgpack-rpc ein Array mit vier Elementen ist. Mit einer kleineren Grenze würde jede Anfrage und jede Antwort abgelehnt. Kleinere Werte würden die Verbindung also unbrauchbar machen, statt sie zu schützen.\n\n---\n\nEin Bytestrom liefert Bytes, keine Nachrichten. `receive()` macht daraus Nachrichten:\n\n**Worauf achten**\n- **Zuerst parsen, dann lesen.** Ein Lesevorgang kann mehrere Nachrichten enthalten, wenn die Gegenseite Anfragen hintereinander schickt. Darum versucht `next()` es zuerst mit dem, was schon im Puffer liegt.\n- **Bytes zählen.** `message_size_` sammelt die verbrauchten Bytes der aktuellen Nachricht über mehrere Lesevorgänge. `pending` addiert die Bytes, die der Unpacker noch zurückhält, etwa den Inhalt eines langen Strings.\n- **Fehler übersetzen.** `size_overflow` (eine Grenze aus Station 15) wird zu `message_too_large`, jeder andere Parserfehler zu `protocol_error`. Die Reihenfolge der `catch`-Blöcke ist wichtig, weil `size_overflow` von `unpack_error` erbt.\n- **Lesen in den Puffer des Unpackers.** `reserve_buffer` und `buffer_consumed` lassen den Strom direkt in den Puffer des Unpackers schreiben, ohne Zwischenkopie.\n\n**Ausprobieren:** Vertausche die beiden `catch`-Blöcke. Clang warnt sofort, dass der zweite Handler nie erreicht wird, und mit `REMOTE_WARNINGS_AS_ERRORS` bricht der Build ab. Ohne diese Option schlagen diese beiden Tests fehl, weil der Fehler jetzt `protocol_error` heißt statt `message_too_large`:\n\n>> ./build/Debug/tests/remote_tests \"clients reject oversized responses\"\n\n>> ./build/Debug/tests/remote_tests \"clients reject responses with more elements than max_elements\"\n\n**Frage:** Ein Angreifer schickt den Kopf eines Strings, der 4 GiB ankündigt, und dann tröpfchenweise Daten. Wann und wodurch wird die Verbindung geschlossen?\n\n*Im Handbuch: Kapitel 5 „Die Verbindung“: „Nachrichten lesen: `receive()`“. Kapitel 16 „Entscheidungen und Funde“: E10.*"
@@ -234,7 +241,7 @@
     },
     {
       "file": "include/remote/detail/session.h",
-      "line": 79,
+      "line": 85,
       "pattern": "\\/\\/\\/ One connection, seen the same way from both of its ends",
       "title": "18 · Die Sitzung",
       "description": "*Antwort zu 17:* `parse_message` akzeptiert sie als gültige Antwort, und `dispatch` gibt sie an `on_response`, denn auch ein Server macht Aufrufe, über einen Peer. Wartet kein Aufruf auf diese msgid, wird sie verworfen. Die Verbindung bleibt offen.\n\n---\n\nEine Sitzung ist eine Verbindung, von einem Ende aus gesehen. Client und Server benutzen dieselbe Klasse und unterscheiden sich nur darin, wie sie Sitzungen anlegen. Deshalb kann jede Seite aufrufen und aufgerufen werden."
@@ -244,18 +251,18 @@
       "line": 79,
       "pattern": "boost::asio::awaitable<boost::system::error_code> session::run\\(",
       "title": "18b · session::run: die Leseschleife beider Seiten",
-      "description": "**Worauf achten**\n- `run` ist eine statische Coroutine mit `self` als `shared_ptr` per Wert. Sie hält die Sitzung am Leben, solange sie liest.\n- Vor jedem Lesen fragt die Schleife, ob sie pausieren muss (Gegendruck, Station 29). Dann wartet sie auf `read_gate_`, einen Timer als Signal.\n- Endet die Verbindung, aus welchem Grund auch immer, schließt `run` sie, lässt die eigenen wartenden Aufrufe mit dem Grund scheitern und bricht die Handler der Gegenseite ab. Den Grund gibt `run` dem Besitzer zurück: Der Server trägt die Sitzung aus, der Client entscheidet über das Wiederverbinden (Station 31).\n- Den Grund bestimmt zuerst die Ausnahme: Eine `system_error` bringt ihren Code mit, jede andere übersetzt `error_code_for`, Speichermangel etwa in `not_enough_memory`. Dann zählt ein gescheiterter Schreibvorgang: Sein Fehler aus `write_error()` ersetzt das `operation_aborted` des Lesens. Eine Ausnahme beim Starten eines Lesevorgangs erreicht das `catch` allerdings nicht, denn Asio startet ihn außerhalb des Rumpfs der Coroutine (F42).\n\n**Frage:** Warum bricht `run` am Ende die laufenden Handler ab, statt sie zu Ende laufen zu lassen?\n\n*Im Handbuch: Kapitel 3 „Architektur“. Kapitel 6 „Die Sitzung“: „Eine Klasse für beide Enden“, „Die Leseschleife“, „Das Ende einer Verbindung“. Kapitel 16 „Entscheidungen und Funde“: E37.*"
+      "description": "**Worauf achten**\n- `run` ist eine statische Coroutine mit `self` als `shared_ptr` per Wert. Sie hält die Sitzung am Leben, solange sie liest.\n- Vor jedem Lesen fragt die Schleife, ob sie pausieren muss (Gegendruck, Station 29). Dann wartet sie auf `read_gate_`, einen Timer als Signal.\n- Endet die Verbindung, aus welchem Grund auch immer, schließt `run` sie, lässt die eigenen wartenden Aufrufe mit dem Grund scheitern und bricht die Handler der Gegenseite ab. Den Grund gibt `run` dem Besitzer zurück: Der Server trägt die Sitzung aus, der Client entscheidet über das Wiederverbinden (Station 31).\n- Den Grund bestimmt zuerst die Ausnahme: Eine `system_error` bringt ihren Code mit, jede andere übersetzt `error_code_for`, Speichermangel etwa in `not_enough_memory`. Dann zählt ein gescheiterter Schreibvorgang: Sein Fehler aus `write_error()` ersetzt das `operation_aborted` des Lesens. Eine Ausnahme beim Starten eines Lesevorgangs entstünde außerhalb des Rumpfs der Coroutine, denn Asio startet ihn erst, wenn sie angehalten ist; `any_stream` macht daraus deshalb den Fehler, mit dem das Lesen endet (Station 39, F42).\n\n**Frage:** Warum bricht `run` am Ende die laufenden Handler ab, statt sie zu Ende laufen zu lassen?\n\n*Im Handbuch: Kapitel 3 „Architektur“. Kapitel 5 „Die Verbindung“: „Ausnahmen beim Starten einer Operation“. Kapitel 6 „Die Sitzung“: „Eine Klasse für beide Enden“, „Die Leseschleife“, „Das Ende einer Verbindung“. Kapitel 16 „Entscheidungen und Funde“: E37, E64.*"
     },
     {
       "file": "src/session.cpp",
-      "line": 111,
+      "line": 112,
       "pattern": "void session::dispatch\\(msgpack::object_handle handle\\) \\{",
       "title": "19 · dispatch: Antworten, Anfragen, Benachrichtigungen",
       "description": "*Antwort zu 18:* Weil niemand mehr ihre Antworten empfängt: Die Verbindung ist zu, und `send()` verwirft, was danach kommt. Ein Handler, der noch auf etwas wartet, täte nur Arbeit, die keiner sieht. Der Abbruch erreicht ihn über seinen Cancellation Slot, und `context::cancelled()` meldet ihn auch synchronen Handlern.\n\n>> ./build/Debug/tests/remote_tests \"handlers are cancelled when their connection is lost\"\n\n---\n\n**Worauf achten**\n- Antworten gehen an `on_response` (Station 25), Anfragen und Benachrichtigungen an Handler. Jeder Aufruf bekommt seine eigene Coroutine, damit ein Handler, der wartet, die Aufrufe hinter ihm nicht aufhält. Antworten können deshalb in anderer Reihenfolge zurückgehen, als die Anfragen kamen.\n- Am Limit der Aufrufe in Bearbeitung und während die Sitzung ausläuft, findet eine Anfrage keinen Platz und wird abgelehnt. Eine Benachrichtigung, die man nicht ablehnen kann, wird verworfen.\n- Die eigenen Benachrichtigungen von `remote` werden auch am Limit behandelt: Ein Abbruch kann einen Platz freimachen, und Streams haben ihre Plätze schon.\n- Die Views im `request` zeigen in die Zone, und das Verschieben des Handles bewegt nur den Zeiger auf die Zone. Die Views bleiben gültig."
     },
     {
       "file": "src/session.cpp",
-      "line": 161,
+      "line": 162,
       "pattern": "\\/\\/ The cancellation slot of the coroutine refers to the call's signal",
       "title": "19b · start: eine Coroutine je Aufruf",
       "description": "Jeder Aufruf bekommt seine eigene Coroutine. `start` bindet ihren Cancellation Slot an das Signal des Aufrufs.\n\n**Frage:** Warum hält der leere Completion Handler, den `start` an `co_spawn` gibt, eine Kopie des Aufrufs fest?\n\n*Im Handbuch: Kapitel 6 „Die Sitzung“: „Die Leseschleife“, „Jeder Aufruf in seiner eigenen Coroutine“. Kapitel 16 „Entscheidungen und Funde“: E22.*"
@@ -263,7 +270,7 @@
     {
       "file": "include/remote/detail/session.h",
       "line": 35,
-      "pattern": "struct incoming_call \\{",
+      "pattern": "struct incoming_call : std::enable_shared_from_this<incoming_call> \\{",
       "title": "20 · incoming_call: ein eingehender Aufruf",
       "description": "*Antwort zu 19:* Der Cancellation Slot der Coroutine gehört zum `cancellation_signal` im `incoming_call`. Asio benutzt diesen Slot, bis die ganze Operation abgeschlossen ist, also auch noch, nachdem der Frame von `serve_request` mit seinem Parameter `call` zerstört ist. Hielte niemand sonst den Aufruf, wäre das Signal dann schon weg. Der Completion Handler lebt bis zum Schluss, mit ihm die Kopie des `shared_ptr` und damit das Signal. Der Kommentar im Code sagt genau das: Der Aufruf überlebt die Coroutine.\n\n---\n\n**Worauf achten**\n- `incoming_call` hält das Handle der Nachricht. Methodenname und Parameter zeigen in dessen Zone, also leben sie genau so lange wie der Aufruf.\n- Der Kontext ist ein Member. Ein Handler, der `remote::context &` nimmt, bekommt eine Referenz darauf (Station 35).\n- `owner` ist ein `weak_ptr`. Der Platz wird erst frei, wenn die Antwort geschrieben ist, und das kann nach dem Ende der Sitzung sein. Dann findet der Deleter keine Sitzung mehr und tut nichts."
     },
@@ -283,7 +290,7 @@
     },
     {
       "file": "include/remote/detail/handler.h",
-      "line": 303,
+      "line": 305,
       "pattern": "procedure_handler make_handler\\(Handler handler\\) \\{",
       "title": "21b · make_handler",
       "description": "`make_handler` baut das Lambda, das zum `procedure_handler` wird. `std::decay_t<Args>`: Aus `const std::string &` wird `std::string`. Die umgewandelten Argumente gehören dem Tupel, nicht der Nachricht."
@@ -318,7 +325,7 @@
     },
     {
       "file": "src/session.cpp",
-      "line": 313,
+      "line": 314,
       "pattern": "boost::asio::awaitable<void> session::serve_request\\(",
       "title": "23 · serve_request: ausführen und antworten",
       "description": "*Antwort zu 22:* Der Client packt einen String. Auf dem Server scheitert `as<Tuple>()` in `convert_arguments`, und der Aufruf endet mit `invalid_arguments` („argument type mismatch“). Der Compiler bemerkt das nicht, weil Server und Client verschiedene Deklarationen benutzen. Die gemeinsame Header-Datei ist genau dazu da, das zu verhindern.\n\n---\n\n**Worauf achten**\n- `scope_exit` trägt den Aufruf auf **jedem** Weg aus `incoming_` aus. Ist die Antwort unterwegs, gibt es nichts mehr abzubrechen.\n- `handlers_->find(call->method)` sucht, ohne einen `std::string` zu bauen: Hash und Vergleich sind „transparent“ (nächster Schritt).\n- Jeder Weg endet mit genau einer Antwort: Ergebnis, `unknown_procedure`, `invalid_arguments` oder `procedure_failed` mit dem Text der Ausnahme. Auch ein abgebrochener Aufruf wird beantwortet.\n- Die Antwort ist eine `outgoing_message`: der Kopf `[1, msgid, nil,` und als Nutzlast das Ergebnis, so wie `invoke` es serialisiert hat. Dazu kommt der Platz als `keep_alive`."
@@ -346,7 +353,7 @@
     },
     {
       "file": "src/session.cpp",
-      "line": 289,
+      "line": 290,
       "pattern": "void session::on_response\\(",
       "title": "25 · on_response: die Antwort findet ihren Aufruf",
       "description": "*Antwort zu 24:* Über die Leitung gehen `unknown_procedure` (4), `invalid_arguments` (5), `procedure_failed` (6), `overloaded` (10) und `shutting_down` (11). Nur lokal entstehen `not_connected`, `protocol_error`, `message_too_large`, `invalid_result`, `timed_out` und `too_many_refusals`. `msgid_in_use` (9) meldet `remote` gar nicht mehr, seit Aufrufe belegte IDs überspringen.\n\n---\n\n**Worauf achten**\n- Die msgid führt in `calls_`. Steht sie dort nicht, hat niemand nach dieser Antwort gefragt, und sie wird verworfen.\n- Der Eintrag wird in jedem Fall gelöscht: Mit der Antwort ist die msgid wieder frei. Steht im Eintrag `nullptr`, wurde der Aufruf aufgegeben (Station 26), und die späte Antwort wird verworfen.\n- Bei Erfolg wandert das ganze Handle in den `pending_call`, `result` zeigt in seine Zone. Ein Fehlerobjekt wird gleich zur Ausnahme (Station 27)."
@@ -395,14 +402,14 @@
     },
     {
       "file": "src/session.cpp",
-      "line": 423,
+      "line": 424,
       "pattern": "void session::abandon_call\\(",
       "title": "28b · abandon_call: remote.cancel",
       "description": "`abandon_call` trägt den Aufruf aus, lässt seine msgid reserviert und schickt `remote.cancel` mit der msgid. Eine abgelaufene Frist geht denselben Weg."
     },
     {
       "file": "src/session.cpp",
-      "line": 222,
+      "line": 223,
       "pattern": "void session::on_cancel\\(",
       "title": "28c · on_cancel: auf der Gegenseite",
       "description": "Die Gegenseite sucht die msgid in `incoming_`. Findet sie den Aufruf, löst `incoming_call::cancel` (weiter oben) über sein `cancellation_signal` einen terminalen Abbruch aus: Die Operation, auf die der Handler wartet, scheitert mit `operation_aborted`. Synchrone Handler sehen `context::cancelled()`.\n\nIst der Aufruf schon beantwortet, ist er nicht mehr eingetragen, und der Abbruch verpufft.\n\n**Frage:** Warum schickt die Gegenseite auch auf einen abgebrochenen Aufruf eine Antwort?\n\n*Im Handbuch: Kapitel 2 „Grundlagen“. Kapitel 6 „Die Sitzung“: „Abbruch über die Leitung“. Kapitel 9 „Kontext und Peer: Aufrufe in beide Richtungen“. Kapitel 16 „Entscheidungen und Funde“: E41.*"
@@ -416,17 +423,17 @@
     },
     {
       "file": "src/session.cpp",
-      "line": 212,
+      "line": 213,
       "pattern": "bool session::must_pause_reading\\(\\) const noexcept \\{",
       "title": "29b · must_pause_reading",
       "description": "Ausnahme: Wartet diese Seite selbst auf Antworten oder auf Kredit für einen Stream, liest sie weiter, denn nur der Leser kann beides liefern. Neue Aufrufe der Gegenseite lehnt sie dann mit `overloaded` ab, Benachrichtigungen verwirft sie."
     },
     {
       "file": "src/session.cpp",
-      "line": 173,
+      "line": 174,
       "pattern": "void session::refuse\\(",
       "title": "29c · refuse und end_in_flight",
-      "description": "**Worauf achten**\n- `refuse` antwortet mit `overloaded`, oder mit `shutting_down`, wenn die Sitzung ausläuft.\n- Auch Ablehnungen kosten Speicher. Jede trägt bis zu ihrem Schreiben eine Kopie von `refusal_token_` in `keep_alive`, sodass `use_count() - 1` die ungeschriebenen zählt. Stehen schon `max_queued_refusals` in der Queue, wirft `refuse` `too_many_refusals`, und die Verbindung endet. Eine Gegenseite, die Anfragen schickt, aber nichts liest, kann diese Seite so nicht zum Puffern ohne Grenze bringen (F34).\n- `end_in_flight` gibt einen Platz frei und weckt den Leser. Läuft die Sitzung aus und war das der letzte Aufruf, weckt es auch `watch_drain` (Station 33).\n- `overloaded` gehört zu den Bedingungen `retryable` und `not_executed`: Der Aufrufer darf es erneut versuchen, auch wenn die Prozedur nicht idempotent ist.\n\n**Frage:** Warum darf die Sitzung nicht einfach aufhören zu lesen, solange sie selbst auf Antworten wartet?\n\n*Im Handbuch: Kapitel 6 „Die Sitzung“: „Gegendruck“, „Ablehnungen mit Budget“. Kapitel 9 „Kontext und Peer: Aufrufe in beide Richtungen“. Kapitel 16 „Entscheidungen und Funde“: E38, E39, E40, E61, F15, F34. Kapitel 17 „Grenzen und Ausblick“: „Kredit ohne Grenze“.*"
+      "description": "**Worauf achten**\n- `refuse` antwortet mit `overloaded`, oder mit `shutting_down`, wenn die Sitzung ausläuft.\n- Auch Ablehnungen kosten Speicher. Jede trägt bis zu ihrem Schreiben eine Kopie von `refusal_token_` in `keep_alive`, sodass `use_count() - 1` die ungeschriebenen zählt. Stehen schon `max_queued_refusals` in der Queue, wirft `refuse` `too_many_refusals`, und die Verbindung endet. Eine Gegenseite, die Anfragen schickt, aber nichts liest, kann diese Seite so nicht zum Puffern ohne Grenze bringen (F34).\n- `end_in_flight` gibt einen Platz frei und weckt den Leser. Läuft die Sitzung aus und war das der letzte Aufruf, weckt es auch `watch_drain` (Station 33).\n- `overloaded` gehört zu den Bedingungen `retryable` und `not_executed`: Der Aufrufer darf es erneut versuchen, auch wenn die Prozedur nicht idempotent ist.\n\n**Frage:** Warum darf die Sitzung nicht einfach aufhören zu lesen, solange sie selbst auf Antworten wartet?\n\n*Im Handbuch: Kapitel 6 „Die Sitzung“: „Gegendruck“, „Ablehnungen mit Budget“. Kapitel 9 „Kontext und Peer: Aufrufe in beide Richtungen“. Kapitel 10 „Streams“: „Ein Fenster für das Schreiben“. Kapitel 16 „Entscheidungen und Funde“: E38, E39, E40, E61, E65, F15, F34, F41.*"
     },
     {
       "file": "src/call.cpp",
@@ -465,7 +472,7 @@
     },
     {
       "file": "src/session.cpp",
-      "line": 456,
+      "line": 457,
       "pattern": "void session::fail_pending_calls\\(",
       "title": "32b · fail_pending_calls",
       "description": "Die Leseschleife der Sitzung bemerkt das Schließen, und `fail_pending_calls` lässt alle wartenden Aufrufe mit dem Grund scheitern. Es nimmt die Tabelle dafür zuerst ganz heraus: Es kommt keine Antwort mehr, jede msgid ist frei, und die Streams darin leben, bis alle ihr Ende gesehen haben.\n\n**Frage:** Der Nutzer zerstört den `client`, während ein Aufruf wartet. Welche Objekte leben noch, wer hält sie, und wie endet der Aufruf?\n\n*Im Handbuch: Kapitel 6 „Die Sitzung“: „Das Ende einer Verbindung“. Kapitel 7 „Der Client und seine Aufrufe“. Kapitel 11 „Nebenläufigkeit“. Kapitel 12 „Lebensdauer und Speicher“. Kapitel 14 „C++-Techniken“: „`enable_shared_from_this`“.*"
@@ -479,7 +486,7 @@
     },
     {
       "file": "src/session.cpp",
-      "line": 195,
+      "line": 196,
       "pattern": "void session::drain\\(\\) \\{",
       "title": "33b · drain: auslaufen lassen",
       "description": "Eine Sitzung, die ausläuft, lehnt neue Anfragen mit `shutting_down` ab, lässt laufende Aufrufe fertig werden und wartet in `watch_drain`, bis keiner mehr in Bearbeitung ist. Weil ein Aufruf seinen Platz bis zum Schreiben der Antwort hält, sind dann alle Antworten draußen."
@@ -542,35 +549,42 @@
     },
     {
       "file": "include/remote/detail/handler.h",
-      "line": 221,
+      "line": 223,
       "pattern": "boost::asio::awaitable<msgpack::sbuffer> send_items\\(",
       "title": "36b · send_items: die schreibende Seite",
       "description": "**Worauf achten**\n- `send_items` holt ein Element, packt es, wartet auf Kredit und schickt es als `remote.item`. Dann das nächste. Der Generator läuft also höchstens ein Element vor dem, wofür der Leser Platz hat.\n- Die Antwort beendet den Stream: `nil` nach dem letzten Element, oder ein Fehler, wenn der Generator wirft. Gibt der Leser auf, wird der Generator dort zerstört, wo er zuletzt anhielt."
     },
     {
       "file": "src/session.cpp",
-      "line": 501,
+      "line": 511,
       "pattern": "boost::asio::awaitable<void> wait_for_credit\\(context \\*ctx\\) \\{",
       "title": "36c · wait_for_credit",
-      "description": "`wait_for_credit` nimmt ein Element Kredit oder wartet auf mehr. Hat der Leser aufgegeben, endet das Warten mit `operation_aborted`, auch wenn noch Kredit übrig wäre.\n\n**Frage:** Warum fragt `send_items` den Generator nach dem nächsten Element, **bevor** es auf Kredit wartet?\n\n*Im Handbuch: Kapitel 10 „Streams“. Kapitel 14 „C++-Techniken“: „Ein eigener Promise-Typ: `generator`“. Kapitel 16 „Entscheidungen und Funde“: E54. Kapitel 17 „Grenzen und Ausblick“: „Generatoren können nicht warten“.*"
+      "description": "`wait_for_credit` nimmt ein Element Kredit oder wartet auf mehr. Es wartet auch, solange `stream_window` Elemente des Streams ungeschrieben sind, das Fenster dieser Seite, denn ob die Gegenseite liest, sagt ihr Kredit nicht (F41). Hat der Leser aufgegeben, endet das Warten mit `operation_aborted`, auch wenn noch Kredit übrig wäre."
     },
     {
       "file": "src/session.cpp",
-      "line": 379,
+      "line": 536,
+      "pattern": "void send_item\\(context \\*ctx, msgpack::sbuffer item\\) \\{",
+      "title": "36d · send_item: ungeschriebene Elemente zählen",
+      "description": "`send_item` gibt jedem Element eine Kopie eines Tokens in `keep_alive` mit, und `use_count()` zählt so die ungeschriebenen Elemente. Gibt die Verbindung das letzte frei, weckt der Deleter den Stream. Er erreicht den Aufruf über einen `weak_ptr` aus `weak_from_this()`, deshalb erbt `incoming_call` von `enable_shared_from_this`. Die Nachrichten-ID taugt dafür nicht, denn die kann eine zweite Anfrage wiederverwenden.\n\n**Frage:** Warum fragt `send_items` den Generator nach dem nächsten Element, **bevor** es auf Kredit wartet?\n\n*Im Handbuch: Kapitel 10 „Streams“: „Die schreibende Seite“, „Ein Fenster für das Schreiben“. Kapitel 14 „C++-Techniken“: „Ein eigener Promise-Typ: `generator`“. Kapitel 16 „Entscheidungen und Funde“: E54, E65, F41. Kapitel 17 „Grenzen und Ausblick“: „Generatoren können nicht warten“.*"
+    },
+    {
+      "file": "src/session.cpp",
+      "line": 380,
       "pattern": "void session::start_stream\\(",
       "title": "37 · Streams: die lesende Seite",
       "description": "*Antwort zu 36:* Damit der Stream so früh wie möglich endet oder scheitert. Ist der Generator fertig oder wirft er, geht die Antwort sofort hinaus, auch wenn der Leser gerade keinen Platz für ein Element hat: Für die Antwort braucht es keinen Kredit. Andersherum hinge der Stream am Kredit, obwohl gar kein Element mehr kommt. Der Kommentar über `send_items` nennt genau das.\n\n---\n\nDer Leser öffnet einen Stream mit `client.open(…)` oder `peer.open(…)`. `stream_state::begin` (in `src/stream.cpp`) übergibt ihn der Sitzung.\n\nDie Anfrage und der erste Kredit, `remote.credit` über `stream_window` Elemente, gehen im selben Puffer hinaus: beide oder keiner. Gingen sie getrennt und scheiterte der zweite Teil, wäre die Anfrage schon draußen, ihre msgid aber wieder frei."
     },
     {
       "file": "src/session.cpp",
-      "line": 404,
+      "line": 405,
       "pattern": "void session::grant_credit\\(",
       "title": "37b · grant_credit: Kredit nachschießen",
       "description": "`outstanding` zählt, wie viele Elemente die Gegenseite noch schicken darf, `consumed`, wie viele der Leser seit dem letzten Kredit genommen hat. Nachschub gibt es gebündelt, sobald das halbe Fenster genommen ist, damit nicht jedes Element eine eigene Nachricht kostet."
     },
     {
       "file": "src/session.cpp",
-      "line": 262,
+      "line": 263,
       "pattern": "if \\(buffer\\.outstanding == 0\\) \\{",
       "title": "37c · Mehr Elemente als erlaubt",
       "description": "Kommen mehr Elemente als erlaubt, scheitert der Stream mit `protocol_error`, und die Gegenseite bekommt `remote.cancel`. Die Antwort kommt trotzdem und gibt die msgid frei."
@@ -612,24 +626,31 @@
     },
     {
       "file": "include/remote/detail/any_stream.h",
-      "line": 23,
+      "line": 126,
       "pattern": "\\/\\/\\/ Any stream that satisfies async_stream, behind one type\\.",
       "title": "39b · any_stream: ein Typ für alle Ströme",
       "description": "`any_stream` hält einen TCP-Socket direkt. Jeden anderen Strom löscht es zur Laufzeit hinter einer virtuellen Schnittstelle, damit der Code der Verbindung einmal in der Bibliothek übersetzt wird, statt in jedem Programm für jeden Stromtyp."
     },
     {
       "file": "include/remote/detail/any_stream.h",
-      "line": 118,
+      "line": 208,
+      "pattern": "void start\\(Handler handler, Start start_operation\\) \\{",
+      "title": "39c · start: Ausnahmen beim Starten",
+      "description": "Beide Wege starten ihre Operationen über `start`. Wirft dabei etwas, bevor jemand den Handler übernommen hat, etwa `bad_alloc` beim Anlegen der Operation, schließt `start` sie mit dem Fehlercode der Ausnahme ab; ob der Handler übernommen ist, verrät der erste Move des `watched_handler`. Auf dem gelöschten Weg fängt das Modell, was der Strom wirft, und tut dasselbe, solange es den Handler noch hat. Bei `co_await` entstünde die Ausnahme außerhalb des Rumpfs der Coroutine und verließe `run()` des `io_context` (F42)."
+    },
+    {
+      "file": "include/remote/detail/any_stream.h",
+      "line": 258,
       "pattern": "void async_write_some\\(const buffer_list &buffers, handler_type handler\\) override \\{",
-      "title": "39c · Viele Puffer durch eine virtuelle Funktion",
+      "title": "39d · Viele Puffer durch eine virtuelle Funktion",
       "description": "Auf dem gelöschten Weg kommen die Puffer in eine Liste fester Größe: bis zu 64, so viele, wie `async_write` einem Schreibvorgang übergibt. Sind es höchstens acht, gibt das Modell eine kleine Liste weiter, die in Asios wiederverwendete Speicherblöcke passt."
     },
     {
       "file": "src/pipe.cpp",
       "line": 72,
       "pattern": "\\/\\/ Destroys the operations that wait on the pipes of an execution context",
-      "title": "39d · Die In-Memory-Pipe",
-      "description": "Die Pipe aus `make_pipe` (`pipe_stream` in `include/remote/pipe.h`) erfüllt das Concept ebenfalls. Für sie gibt es diesen Dienst des Execution Context: Eine Pipe hält ihre wartenden Operationen selbst, und eine Operation kann den Strom besitzen, auf den sie wartet, wie der Leser einer Verbindung. Ohne den Dienst hielten sich beide gegenseitig am Leben, wenn der Kontext verschwindet.\n\n**Frage:** Warum hält `any_stream` einen TCP-Socket direkt, statt ihn wie jeden anderen Strom hinter die virtuelle Schnittstelle zu legen?\n\n*Im Handbuch: Kapitel 5 „Die Verbindung“: „Was ein Strom können muss“, „Ein Typ für alle Ströme“, „Viele Puffer durch eine virtuelle Funktion“, „Die In-Memory-Pipe“. Kapitel 14 „C++-Techniken“: „`any_stream`: Laufzeit-Polymorphie mit Abkürzung“. Kapitel 16 „Entscheidungen und Funde“: E35, E36, F20.*"
+      "title": "39e · Die In-Memory-Pipe",
+      "description": "Die Pipe aus `make_pipe` (`pipe_stream` in `include/remote/pipe.h`) erfüllt das Concept ebenfalls. Für sie gibt es diesen Dienst des Execution Context: Eine Pipe hält ihre wartenden Operationen selbst, und eine Operation kann den Strom besitzen, auf den sie wartet, wie der Leser einer Verbindung. Ohne den Dienst hielten sich beide gegenseitig am Leben, wenn der Kontext verschwindet.\n\n**Frage:** Warum hält `any_stream` einen TCP-Socket direkt, statt ihn wie jeden anderen Strom hinter die virtuelle Schnittstelle zu legen?\n\n*Im Handbuch: Kapitel 5 „Die Verbindung“: „Was ein Strom können muss“, „Ein Typ für alle Ströme“, „Viele Puffer durch eine virtuelle Funktion“, „Ausnahmen beim Starten einer Operation“, „Die In-Memory-Pipe“. Kapitel 14 „C++-Techniken“: „`any_stream`: Laufzeit-Polymorphie mit Abkürzung“. Kapitel 16 „Entscheidungen und Funde“: E35, E36, E64, F20, F42.*"
     },
     {
       "file": "tests/test_client_server.cpp",

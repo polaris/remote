@@ -329,12 +329,15 @@ Auf einem Strom darf nur ein Schreibvorgang gleichzeitig laufen, sonst vermische
 """),
     step("src/connection.cpp", "void connection::written(", "13c · written", """
 Die Nachrichten bleiben in `writing_`, bis das Schreiben fertig ist. Sie besitzen die Bytes, auf die die Puffer zeigen, und ihre Anwesenheit zeigt `send()`, dass geschrieben wird. Erst `written` gibt sie frei und damit alles, was ihr `keep_alive` hält.
+"""),
+    step("src/connection.cpp", "void connection::fail(", "13d · fail", """
+Scheitert ein Schreibvorgang, während die Verbindung offen ist, merkt sich `fail` den Fehler in `write_error_` und schließt. Die Leseschleife meldet ihn dann den wartenden Aufrufen, statt des `operation_aborted`, mit dem ihr Lesen nur deshalb endete (Station 18).
 
-Scheitert ein Schreibvorgang, während die Verbindung offen ist, merkt sich `written` den Fehler in `write_error_` und schließt. Die Leseschleife meldet ihn dann den wartenden Aufrufen, statt des `operation_aborted`, mit dem ihr Lesen nur deshalb endete (Station 18).
+Startet ein Schreibvorgang gar nicht, etwa weil die Puffer keinen Speicher bekommen, fängt `write_queued` die Ausnahme und endet ebenso in `fail`. Weitergeben darf es sie nicht: Es läuft oft in der Coroutine, die einen Aufruf bedient, und die verwirft Ausnahmen. Bis nach 0.4.0 blieb `writing_` dann gefüllt, und die Verbindung schrieb nie wieder (F43).
 
 **Frage:** Was bringt das sammelnde Schreiben bei vielen gleichzeitigen Aufrufen, und warum ändert es bei Aufrufen, die einer nach dem anderen kommen, nichts?
 
-*Im Handbuch: Kapitel 5 „Die Verbindung“: „Alles auf einmal schreiben“. Kapitel 12 „Lebensdauer und Speicher“. Kapitel 15 „Build, Tests und Werkzeuge“: „Benchmark“. Kapitel 16 „Entscheidungen und Funde“: E13.*
+*Im Handbuch: Kapitel 5 „Die Verbindung“: „Alles auf einmal schreiben“. Kapitel 12 „Lebensdauer und Speicher“. Kapitel 15 „Build, Tests und Werkzeuge“: „Benchmark“. Kapitel 16 „Entscheidungen und Funde“: E13, F43.*
 """),
 
     # ---------------------------------------------------------------- Etappe III
@@ -428,11 +431,11 @@ Eine Sitzung ist eine Verbindung, von einem Ende aus gesehen. Client und Server 
 - `run` ist eine statische Coroutine mit `self` als `shared_ptr` per Wert. Sie hält die Sitzung am Leben, solange sie liest.
 - Vor jedem Lesen fragt die Schleife, ob sie pausieren muss (Gegendruck, Station 29). Dann wartet sie auf `read_gate_`, einen Timer als Signal.
 - Endet die Verbindung, aus welchem Grund auch immer, schließt `run` sie, lässt die eigenen wartenden Aufrufe mit dem Grund scheitern und bricht die Handler der Gegenseite ab. Den Grund gibt `run` dem Besitzer zurück: Der Server trägt die Sitzung aus, der Client entscheidet über das Wiederverbinden (Station 31).
-- Den Grund bestimmt zuerst die Ausnahme: Eine `system_error` bringt ihren Code mit, jede andere übersetzt `error_code_for`, Speichermangel etwa in `not_enough_memory`. Dann zählt ein gescheiterter Schreibvorgang: Sein Fehler aus `write_error()` ersetzt das `operation_aborted` des Lesens. Eine Ausnahme beim Starten eines Lesevorgangs erreicht das `catch` allerdings nicht, denn Asio startet ihn außerhalb des Rumpfs der Coroutine (F42).
+- Den Grund bestimmt zuerst die Ausnahme: Eine `system_error` bringt ihren Code mit, jede andere übersetzt `error_code_for`, Speichermangel etwa in `not_enough_memory`. Dann zählt ein gescheiterter Schreibvorgang: Sein Fehler aus `write_error()` ersetzt das `operation_aborted` des Lesens. Eine Ausnahme beim Starten eines Lesevorgangs entstünde außerhalb des Rumpfs der Coroutine, denn Asio startet ihn erst, wenn sie angehalten ist; `any_stream` macht daraus deshalb den Fehler, mit dem das Lesen endet (Station 39, F42).
 
 **Frage:** Warum bricht `run` am Ende die laufenden Handler ab, statt sie zu Ende laufen zu lassen?
 
-*Im Handbuch: Kapitel 3 „Architektur“. Kapitel 6 „Die Sitzung“: „Eine Klasse für beide Enden“, „Die Leseschleife“, „Das Ende einer Verbindung“. Kapitel 16 „Entscheidungen und Funde“: E37.*
+*Im Handbuch: Kapitel 3 „Architektur“. Kapitel 5 „Die Verbindung“: „Ausnahmen beim Starten einer Operation“. Kapitel 6 „Die Sitzung“: „Eine Klasse für beide Enden“, „Die Leseschleife“, „Das Ende einer Verbindung“. Kapitel 16 „Entscheidungen und Funde“: E37, E64.*
 """),
     step("src/session.cpp", "void session::dispatch(msgpack::object_handle handle) {", "19 · dispatch: Antworten, Anfragen, Benachrichtigungen", """
 *Antwort zu 18:* Weil niemand mehr ihre Antworten empfängt: Die Verbindung ist zu, und `send()` verwirft, was danach kommt. Ein Handler, der noch auf etwas wartet, täte nur Arbeit, die keiner sieht. Der Abbruch erreicht ihn über seinen Cancellation Slot, und `context::cancelled()` meldet ihn auch synchronen Handlern.
@@ -454,7 +457,7 @@ Jeder Aufruf bekommt seine eigene Coroutine. `start` bindet ihren Cancellation S
 
 *Im Handbuch: Kapitel 6 „Die Sitzung“: „Die Leseschleife“, „Jeder Aufruf in seiner eigenen Coroutine“. Kapitel 16 „Entscheidungen und Funde“: E22.*
 """),
-    step("include/remote/detail/session.h", "struct incoming_call {", "20 · incoming_call: ein eingehender Aufruf", """
+    step("include/remote/detail/session.h", "struct incoming_call : std::enable_shared_from_this<incoming_call> {", "20 · incoming_call: ein eingehender Aufruf", """
 *Antwort zu 19:* Der Cancellation Slot der Coroutine gehört zum `cancellation_signal` im `incoming_call`. Asio benutzt diesen Slot, bis die ganze Operation abgeschlossen ist, also auch noch, nachdem der Frame von `serve_request` mit seinem Parameter `call` zerstört ist. Hielte niemand sonst den Aufruf, wäre das Signal dann schon weg. Der Completion Handler lebt bis zum Schluss, mit ihm die Kopie des `shared_ptr` und damit das Signal. Der Kommentar im Code sagt genau das: Der Aufruf überlebt die Coroutine.
 
 ---
@@ -642,7 +645,7 @@ Ausnahme: Wartet diese Seite selbst auf Antworten oder auf Kredit für einen Str
 
 **Frage:** Warum darf die Sitzung nicht einfach aufhören zu lesen, solange sie selbst auf Antworten wartet?
 
-*Im Handbuch: Kapitel 6 „Die Sitzung“: „Gegendruck“, „Ablehnungen mit Budget“. Kapitel 9 „Kontext und Peer: Aufrufe in beide Richtungen“. Kapitel 16 „Entscheidungen und Funde“: E38, E39, E40, E61, F15, F34. Kapitel 17 „Grenzen und Ausblick“: „Kredit ohne Grenze“.*
+*Im Handbuch: Kapitel 6 „Die Sitzung“: „Gegendruck“, „Ablehnungen mit Budget“. Kapitel 9 „Kontext und Peer: Aufrufe in beide Richtungen“. Kapitel 10 „Streams“: „Ein Fenster für das Schreiben“. Kapitel 16 „Entscheidungen und Funde“: E38, E39, E40, E61, E65, F15, F34, F41.*
 """),
     step("src/call.cpp", "bool call_state::retry() noexcept {", "30 · Wiederholen", """
 *Antwort zu 29:* Weil sonst Rückrufe verklemmen. Ruft ein Handler am Limit die Gegenseite zurück, wartet er auf eine Antwort, die nur der Leser liefern kann. Hörte der Leser auf, gäbe der Handler seinen Platz nie frei, und der Leser liefe nie wieder an. Darum liest die Sitzung weiter und lehnt ab, was keinen Platz findet. Ablehnen statt Zurückhalten hält den Speicher begrenzt, und weil auch Ablehnungen Speicher kosten, endet die Verbindung, bevor mehr als `max_queued_refusals` ungeschrieben warten.
@@ -791,11 +794,14 @@ Ein Generator ist lazy: Sein Rumpf läuft erst, wenn `next()` nach einem Element
 - Die Antwort beendet den Stream: `nil` nach dem letzten Element, oder ein Fehler, wenn der Generator wirft. Gibt der Leser auf, wird der Generator dort zerstört, wo er zuletzt anhielt.
 """),
     step("src/session.cpp", "boost::asio::awaitable<void> wait_for_credit(context *ctx) {", "36c · wait_for_credit", """
-`wait_for_credit` nimmt ein Element Kredit oder wartet auf mehr. Hat der Leser aufgegeben, endet das Warten mit `operation_aborted`, auch wenn noch Kredit übrig wäre.
+`wait_for_credit` nimmt ein Element Kredit oder wartet auf mehr. Es wartet auch, solange `stream_window` Elemente des Streams ungeschrieben sind, das Fenster dieser Seite, denn ob die Gegenseite liest, sagt ihr Kredit nicht (F41). Hat der Leser aufgegeben, endet das Warten mit `operation_aborted`, auch wenn noch Kredit übrig wäre.
+"""),
+    step("src/session.cpp", "void send_item(context *ctx, msgpack::sbuffer item) {", "36d · send_item: ungeschriebene Elemente zählen", """
+`send_item` gibt jedem Element eine Kopie eines Tokens in `keep_alive` mit, und `use_count()` zählt so die ungeschriebenen Elemente. Gibt die Verbindung das letzte frei, weckt der Deleter den Stream. Er erreicht den Aufruf über einen `weak_ptr` aus `weak_from_this()`, deshalb erbt `incoming_call` von `enable_shared_from_this`. Die Nachrichten-ID taugt dafür nicht, denn die kann eine zweite Anfrage wiederverwenden.
 
 **Frage:** Warum fragt `send_items` den Generator nach dem nächsten Element, **bevor** es auf Kredit wartet?
 
-*Im Handbuch: Kapitel 10 „Streams“. Kapitel 14 „C++-Techniken“: „Ein eigener Promise-Typ: `generator`“. Kapitel 16 „Entscheidungen und Funde“: E54. Kapitel 17 „Grenzen und Ausblick“: „Generatoren können nicht warten“.*
+*Im Handbuch: Kapitel 10 „Streams“: „Die schreibende Seite“, „Ein Fenster für das Schreiben“. Kapitel 14 „C++-Techniken“: „Ein eigener Promise-Typ: `generator`“. Kapitel 16 „Entscheidungen und Funde“: E54, E65, F41. Kapitel 17 „Grenzen und Ausblick“: „Generatoren können nicht warten“.*
 """),
     step("src/session.cpp", "void session::start_stream(", "37 · Streams: die lesende Seite", """
 *Antwort zu 36:* Damit der Stream so früh wie möglich endet oder scheitert. Ist der Generator fertig oder wirft er, geht die Antwort sofort hinaus, auch wenn der Leser gerade keinen Platz für ein Element hat: Für die Antwort braucht es keinen Kredit. Andersherum hinge der Stream am Kredit, obwohl gar kein Element mehr kommt. Der Kommentar über `send_items` nennt genau das.
@@ -858,15 +864,18 @@ Das Concept `async_stream` beschreibt, was `remote` von einem Bytestrom braucht:
     step("include/remote/detail/any_stream.h", "/// Any stream that satisfies async_stream, behind one type.", "39b · any_stream: ein Typ für alle Ströme", """
 `any_stream` hält einen TCP-Socket direkt. Jeden anderen Strom löscht es zur Laufzeit hinter einer virtuellen Schnittstelle, damit der Code der Verbindung einmal in der Bibliothek übersetzt wird, statt in jedem Programm für jeden Stromtyp.
 """),
-    step("include/remote/detail/any_stream.h", "void async_write_some(const buffer_list &buffers, handler_type handler) override {", "39c · Viele Puffer durch eine virtuelle Funktion", """
+    step("include/remote/detail/any_stream.h", "void start(Handler handler, Start start_operation) {", "39c · start: Ausnahmen beim Starten", """
+Beide Wege starten ihre Operationen über `start`. Wirft dabei etwas, bevor jemand den Handler übernommen hat, etwa `bad_alloc` beim Anlegen der Operation, schließt `start` sie mit dem Fehlercode der Ausnahme ab; ob der Handler übernommen ist, verrät der erste Move des `watched_handler`. Auf dem gelöschten Weg fängt das Modell, was der Strom wirft, und tut dasselbe, solange es den Handler noch hat. Bei `co_await` entstünde die Ausnahme außerhalb des Rumpfs der Coroutine und verließe `run()` des `io_context` (F42).
+"""),
+    step("include/remote/detail/any_stream.h", "void async_write_some(const buffer_list &buffers, handler_type handler) override {", "39d · Viele Puffer durch eine virtuelle Funktion", """
 Auf dem gelöschten Weg kommen die Puffer in eine Liste fester Größe: bis zu 64, so viele, wie `async_write` einem Schreibvorgang übergibt. Sind es höchstens acht, gibt das Modell eine kleine Liste weiter, die in Asios wiederverwendete Speicherblöcke passt.
 """),
-    step("src/pipe.cpp", "// Destroys the operations that wait on the pipes of an execution context", "39d · Die In-Memory-Pipe", """
+    step("src/pipe.cpp", "// Destroys the operations that wait on the pipes of an execution context", "39e · Die In-Memory-Pipe", """
 Die Pipe aus `make_pipe` (`pipe_stream` in `include/remote/pipe.h`) erfüllt das Concept ebenfalls. Für sie gibt es diesen Dienst des Execution Context: Eine Pipe hält ihre wartenden Operationen selbst, und eine Operation kann den Strom besitzen, auf den sie wartet, wie der Leser einer Verbindung. Ohne den Dienst hielten sich beide gegenseitig am Leben, wenn der Kontext verschwindet.
 
 **Frage:** Warum hält `any_stream` einen TCP-Socket direkt, statt ihn wie jeden anderen Strom hinter die virtuelle Schnittstelle zu legen?
 
-*Im Handbuch: Kapitel 5 „Die Verbindung“: „Was ein Strom können muss“, „Ein Typ für alle Ströme“, „Viele Puffer durch eine virtuelle Funktion“, „Die In-Memory-Pipe“. Kapitel 14 „C++-Techniken“: „`any_stream`: Laufzeit-Polymorphie mit Abkürzung“. Kapitel 16 „Entscheidungen und Funde“: E35, E36, F20.*
+*Im Handbuch: Kapitel 5 „Die Verbindung“: „Was ein Strom können muss“, „Ein Typ für alle Ströme“, „Viele Puffer durch eine virtuelle Funktion“, „Ausnahmen beim Starten einer Operation“, „Die In-Memory-Pipe“. Kapitel 14 „C++-Techniken“: „`any_stream`: Laufzeit-Polymorphie mit Abkürzung“. Kapitel 16 „Entscheidungen und Funde“: E35, E36, E64, F20, F42.*
 """),
     step("tests/test_client_server.cpp", "T run(asio::awaitable<T> task) {", "40 · Die Tests als Werkzeug", """
 *Antwort zu 39:* Weil TCP der häufige Fall ist und die Typlöschung etwas kostet: einen indirekten Aufruf und einen typgelöschten Completion Handler mit typgelöschtem Executor für jedes Lesen und Schreiben. Das sind etwa fünf Prozent des Durchsatzes kleiner Aufrufe (Commit be8a0a7). TCP zahlt das nicht, die selteneren Ströme schon.

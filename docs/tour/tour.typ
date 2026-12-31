@@ -405,20 +405,22 @@ Eine Operation von `remote` hat drei Orte. Sie beginnt auf dem Thread, der sie a
 #wo("src/connection.cpp", "void connection::write_queued() {")
 
 #auszug("src/connection.cpp", "void connection::send(", markiert: ("if (writing_.empty()) {",))
-#auszug("src/connection.cpp", "void connection::write_queued() {", markiert: ("writing_.swap(queue_);", "boost::asio::async_write(stream_", "bind_executor(strand_"))
-#auszug("src/connection.cpp", "void connection::written(", markiert: ("writing_.clear();", "write_error_ = ec;"))
+#auszug("src/connection.cpp", "void connection::write_queued() {", markiert: ("writing_.swap(queue_);", "boost::asio::async_write(stream_", "bind_executor(strand_", "fail(error_code_for(std::current_exception()));"))
+#auszug("src/connection.cpp", "void connection::written(", markiert: ("writing_.clear();", "fail(ec);"))
+#auszug("src/connection.cpp", "void connection::fail(", markiert: ("write_error_ = ec;",))
 
 #achten(
   [Auf einem Strom darf nur ein Schreibvorgang gleichzeitig laufen, sonst vermischen sich die Bytes zweier Nachrichten. Solange einer läuft, sammelt `send()` weitere Nachrichten in `queue_`.],
   [`write_queued` nimmt *alles*, was sich angesammelt hat, und schreibt es mit einem `async_write` über viele Puffer: Kopf, Nutzlast, geteilte Nutzlast, für jede Nachricht. Das ist ein sammelndes Schreiben (Gather-Write). Kopiert wird dabei nichts.],
   [Die Nachrichten bleiben in `writing_`, bis das Schreiben fertig ist. Sie besitzen die Bytes, auf die die Puffer zeigen, und ihre Anwesenheit zeigt `send()`, dass geschrieben wird. Erst `written` gibt sie frei und damit alles, was ihr `keep_alive` hält.],
   [Der Completion Handler ist an den Strand gebunden (`bind_executor`), denn der Strom kann einen anderen Executor haben, etwa eine Pipe. Er hält per `shared_from_this()` die Verbindung am Leben.],
-  [Scheitert ein Schreibvorgang, während die Verbindung offen ist, merkt sich `written` den Fehler in `write_error_` und schließt. Die Leseschleife meldet ihn dann den wartenden Aufrufen, statt des `operation_aborted`, mit dem ihr Lesen nur deshalb endete (Station 18).],
+  [Scheitert ein Schreibvorgang, während die Verbindung offen ist, merkt sich `fail` den Fehler in `write_error_` und schließt. Die Leseschleife meldet ihn dann den wartenden Aufrufen, statt des `operation_aborted`, mit dem ihr Lesen nur deshalb endete (Station 18).],
+  [Startet ein Schreibvorgang gar nicht, etwa weil die Puffer keinen Speicher bekommen, fängt `write_queued` die Ausnahme und endet ebenso in `fail`. Weitergeben darf es sie nicht: Es läuft oft in der Coroutine, die einen Aufruf bedient, und die verwirft Ausnahmen. Bis nach 0.4.0 blieb `writing_` dann gefüllt, und die Verbindung schrieb nie wieder (F43).],
 )
 
 #frage(13)[Was bringt das sammelnde Schreiben bei vielen gleichzeitigen Aufrufen, und warum ändert es bei Aufrufen, die einer nach dem anderen kommen, nichts?]
 
-#handbuch[Kapitel 5 „Die Verbindung“: „Alles auf einmal schreiben“. Kapitel 12 „Lebensdauer und Speicher“. Kapitel 15 „Build, Tests und Werkzeuge“: „Benchmark“. Kapitel 16 „Entscheidungen und Funde“: E13.]
+#handbuch[Kapitel 5 „Die Verbindung“: „Alles auf einmal schreiben“. Kapitel 12 „Lebensdauer und Speicher“. Kapitel 15 „Build, Tests und Werkzeuge“: „Benchmark“. Kapitel 16 „Entscheidungen und Funde“: E13, F43.]
 
 // ---------------------------------------------------------------------------------------------
 
@@ -518,12 +520,12 @@ Ein Bytestrom liefert Bytes, keine Nachrichten. `receive()` macht daraus Nachric
   [`run` ist eine statische Coroutine mit `self` als `shared_ptr` per Wert. Sie hält die Sitzung am Leben, solange sie liest.],
   [Vor jedem Lesen fragt die Schleife, ob sie pausieren muss (Gegendruck, Station 29). Dann wartet sie auf `read_gate_`, einen Timer als Signal.],
   [Endet die Verbindung, aus welchem Grund auch immer, schließt `run` sie, lässt die eigenen wartenden Aufrufe mit dem Grund scheitern und bricht die Handler der Gegenseite ab. Den Grund gibt `run` dem Besitzer zurück: Der Server trägt die Sitzung aus, der Client entscheidet über das Wiederverbinden (Station 31).],
-  [Den Grund bestimmt zuerst die Ausnahme: Eine `system_error` bringt ihren Code mit, jede andere übersetzt `error_code_for`, Speichermangel etwa in `not_enough_memory`. Dann zählt ein gescheiterter Schreibvorgang: Sein Fehler aus `write_error()` ersetzt das `operation_aborted` des Lesens. Eine Ausnahme beim Starten eines Lesevorgangs erreicht das `catch` allerdings nicht, denn Asio startet ihn außerhalb des Rumpfs der Coroutine (F42).],
+  [Den Grund bestimmt zuerst die Ausnahme: Eine `system_error` bringt ihren Code mit, jede andere übersetzt `error_code_for`, Speichermangel etwa in `not_enough_memory`. Dann zählt ein gescheiterter Schreibvorgang: Sein Fehler aus `write_error()` ersetzt das `operation_aborted` des Lesens. Eine Ausnahme beim Starten eines Lesevorgangs entstünde außerhalb des Rumpfs der Coroutine, denn Asio startet ihn erst, wenn sie angehalten ist; `any_stream` macht daraus deshalb den Fehler, mit dem das Lesen endet (Station 39, F42).],
 )
 
 #frage(18)[Warum bricht `run` am Ende die laufenden Handler ab, statt sie zu Ende laufen zu lassen?]
 
-#handbuch[Kapitel 3 „Architektur“. Kapitel 6 „Die Sitzung“: „Eine Klasse für beide Enden“, „Die Leseschleife“, „Das Ende einer Verbindung“. Kapitel 16 „Entscheidungen und Funde“: E37.]
+#handbuch[Kapitel 3 „Architektur“. Kapitel 5 „Die Verbindung“: „Ausnahmen beim Starten einer Operation“. Kapitel 6 „Die Sitzung“: „Eine Klasse für beide Enden“, „Die Leseschleife“, „Das Ende einer Verbindung“. Kapitel 16 „Entscheidungen und Funde“: E37, E64.]
 
 == Station 19: `dispatch`: Antworten, Anfragen, Benachrichtigungen
 
@@ -548,7 +550,7 @@ Jeder Aufruf bekommt seine eigene Coroutine. `start` bindet ihren Cancellation S
 
 == Station 20: `incoming_call`: ein eingehender Aufruf und sein Platz
 
-#wo("include/remote/detail/session.h", "struct incoming_call {")
+#wo("include/remote/detail/session.h", "struct incoming_call : std::enable_shared_from_this<incoming_call> {")
 
 #auszug("include/remote/detail/session.h", "const std::weak_ptr<session> owner;", zeilen: 17, markiert: ("const msgpack::object_handle message;", "std::shared_ptr<void> place;"))
 #auszug("src/session.cpp", "incoming_call::incoming_call(", markiert: ("begin_in_flight()", "place = std::shared_ptr<void>", "s->end_in_flight()"))
@@ -757,7 +759,7 @@ Auf der Gegenseite:
 
 #frage(29)[Warum darf die Sitzung nicht einfach aufhören zu lesen, solange sie selbst auf Antworten wartet?]
 
-#handbuch[Kapitel 6 „Die Sitzung“: „Gegendruck“, „Ablehnungen mit Budget“. Kapitel 9 „Kontext und Peer: Aufrufe in beide Richtungen“. Kapitel 16 „Entscheidungen und Funde“: E38, E39, E40, E61, F15, F34. Kapitel 17 „Grenzen und Ausblick“: „Kredit ohne Grenze“.]
+#handbuch[Kapitel 6 „Die Sitzung“: „Gegendruck“, „Ablehnungen mit Budget“. Kapitel 9 „Kontext und Peer: Aufrufe in beide Richtungen“. Kapitel 10 „Streams“: „Ein Fenster für das Schreiben“. Kapitel 16 „Entscheidungen und Funde“: E38, E39, E40, E61, E65, F15, F34, F41.]
 
 == Station 30: Wiederholen
 
@@ -894,18 +896,20 @@ Eine Prozedur, die einen Stream liefert, deklariert `remote::stream<T>` als Erge
 
 #auszug("include/remote/generator.h", "std::optional<T> next() {", markiert: ("handle_.resume();",))
 #auszug("include/remote/detail/handler.h", "boost::asio::awaitable<msgpack::sbuffer> send_items(", davor: 4, markiert: ("items.next()", "co_await wait_for_credit(ctx);", "send_item(ctx, std::move(packed));", "co_return end_of_stream();"))
-#auszug("src/session.cpp", "boost::asio::awaitable<void> wait_for_credit(context *ctx) {", markiert: ("if (call.cancelled) {", "co_await session::await_credit", "--call.credit;"))
+#auszug("src/session.cpp", "boost::asio::awaitable<void> wait_for_credit(context *ctx) {", markiert: ("if (call.cancelled) {", "if (call.credit > 0 && unwritten < owner->stream_window()) {", "co_await session::await_credit", "--call.credit;"))
+#auszug("src/session.cpp", "void send_item(context *ctx, msgpack::sbuffer item) {", markiert: ("if (unwritten.use_count() == 0) {", ".keep_alive = std::move(unwritten)"))
 
 #achten(
   [Ein Generator ist lazy: Sein Rumpf läuft erst, wenn `next()` nach einem Element fragt, und nach jedem `co_yield` hält er an. `co_await` ist in ihm verboten (`await_transform` ist gelöscht). Er läuft Schritt für Schritt auf dem Strand oder auf dem Executor, den `add_procedure` bekam.],
   [`send_items` holt ein Element, packt es, wartet auf Kredit und schickt es als `remote.item`. Dann das nächste. Der Generator läuft also höchstens ein Element vor dem, wofür der Leser Platz hat.],
-  [`wait_for_credit` nimmt ein Element Kredit oder wartet auf mehr. Hat der Leser aufgegeben, endet das Warten mit `operation_aborted`, auch wenn noch Kredit übrig wäre.],
+  [`wait_for_credit` nimmt ein Element Kredit oder wartet auf mehr. Es wartet auch, solange `stream_window` Elemente des Streams ungeschrieben sind, das Fenster dieser Seite, denn ob die Gegenseite liest, sagt ihr Kredit nicht (F41). Hat der Leser aufgegeben, endet das Warten mit `operation_aborted`, auch wenn noch Kredit übrig wäre.],
+  [`send_item` gibt jedem Element eine Kopie eines Tokens in `keep_alive` mit, und `use_count()` zählt so die ungeschriebenen Elemente. Gibt die Verbindung das letzte frei, weckt der Deleter den Stream. Er erreicht den Aufruf über einen `weak_ptr` aus `weak_from_this()`, deshalb erbt `incoming_call` von `enable_shared_from_this`. Die Nachrichten-ID taugt dafür nicht, denn die kann eine zweite Anfrage wiederverwenden.],
   [Die Antwort beendet den Stream: `nil` nach dem letzten Element, oder ein Fehler, wenn der Generator wirft. Gibt der Leser auf, wird der Generator dort zerstört, wo er zuletzt anhielt.],
 )
 
 #frage(36)[Warum fragt `send_items` den Generator nach dem nächsten Element, *bevor* es auf Kredit wartet?]
 
-#handbuch[Kapitel 10 „Streams“. Kapitel 14 „C++-Techniken“: „Ein eigener Promise-Typ: `generator`“. Kapitel 16 „Entscheidungen und Funde“: E54. Kapitel 17 „Grenzen und Ausblick“: „Generatoren können nicht warten“.]
+#handbuch[Kapitel 10 „Streams“: „Die schreibende Seite“, „Ein Fenster für das Schreiben“. Kapitel 14 „C++-Techniken“: „Ein eigener Promise-Typ: `generator`“. Kapitel 16 „Entscheidungen und Funde“: E54, E65, F41. Kapitel 17 „Grenzen und Ausblick“: „Generatoren können nicht warten“.]
 
 == Station 37: Streams: Kredit und die lesende Seite
 
@@ -957,7 +961,8 @@ Und wenn die Gegenseite sich nicht daran hält:
 #wo("include/remote/detail/any_stream.h", "class any_stream {")
 
 #auszug("include/remote/transport.h", "/// Holds for a connected byte stream that remote can send messages over", zeilen: 14)
-#auszug("include/remote/detail/any_stream.h", "/// Any stream that satisfies async_stream, behind one type.", zeilen: 22, markiert: ("if constexpr (std::same_as<Stream, boost::asio::ip::tcp::socket>)", "impl_ = std::make_unique<model<Stream>>"))
+#auszug("include/remote/detail/any_stream.h", "/// Any stream that satisfies async_stream, behind one type.", zeilen: 25, markiert: ("if constexpr (std::same_as<Stream, boost::asio::ip::tcp::socket>)", "impl_ = std::make_unique<model<Stream>>"))
+#auszug("include/remote/detail/any_stream.h", "    void start(Handler handler, Start start_operation) {", davor: 7, markiert: ("watched_handler<Handler> watched{std::move(handler), taken};", "complete_with(std::move(watched.handler()), std::current_exception(), get_executor());"))
 #auszug("include/remote/detail/any_stream.h", "void async_write_some(const buffer_list &buffers, handler_type handler) override {", markiert: ("small_buffer_list{buffers}",))
 
 Die Pipe aus `make_pipe` (#ort("include/remote/pipe.h", "class pipe_stream {")) erfüllt das Concept ebenfalls. Für sie gibt es einen Dienst des Execution Context:
@@ -967,13 +972,14 @@ Die Pipe aus `make_pipe` (#ort("include/remote/pipe.h", "class pipe_stream {")) 
 #achten(
   [Das Concept `async_stream` beschreibt, was `remote` von einem Bytestrom braucht: lesen und schreiben wie bei Asio, verschieben, schließen, direkt oder über die Schicht darunter. TCP, Unix-Sockets, TLS nach dem Handshake und die Pipe erfüllen es.],
   [`any_stream` hält einen TCP-Socket direkt. Jeden anderen Strom löscht es zur Laufzeit hinter einer virtuellen Schnittstelle, damit der Code der Verbindung einmal in der Bibliothek übersetzt wird, statt in jedem Programm für jeden Stromtyp.],
+  [Beide Wege starten ihre Operationen über `start`. Wirft dabei etwas, bevor jemand den Handler übernommen hat, etwa `bad_alloc` beim Anlegen der Operation, schließt `start` sie mit dem Fehlercode der Ausnahme ab; ob der Handler übernommen ist, verrät der erste Move des `watched_handler`. Auf dem gelöschten Weg fängt das Modell, was der Strom wirft, und tut dasselbe, solange es den Handler noch hat. Bei `co_await` entstünde die Ausnahme außerhalb des Rumpfs der Coroutine und verließe `run()` des `io_context` (F42).],
   [Auf dem gelöschten Weg kommen die Puffer in eine Liste fester Größe: bis zu 64, so viele, wie `async_write` einem Schreibvorgang übergibt. Sind es höchstens acht, gibt das Modell eine kleine Liste weiter, die in Asios wiederverwendete Speicherblöcke passt.],
   [Eine Pipe hält ihre wartenden Operationen selbst, und eine Operation kann den Strom besitzen, auf den sie wartet, wie der Leser einer Verbindung. Ohne den Dienst hielten sich beide gegenseitig am Leben, wenn der Kontext verschwindet.],
 )
 
 #frage(39)[Warum hält `any_stream` einen TCP-Socket direkt, statt ihn wie jeden anderen Strom hinter die virtuelle Schnittstelle zu legen?]
 
-#handbuch[Kapitel 5 „Die Verbindung“: „Was ein Strom können muss“, „Ein Typ für alle Ströme“, „Viele Puffer durch eine virtuelle Funktion“, „Die In-Memory-Pipe“. Kapitel 14 „C++-Techniken“: „`any_stream`: Laufzeit-Polymorphie mit Abkürzung“. Kapitel 16 „Entscheidungen und Funde“: E35, E36, F20.]
+#handbuch[Kapitel 5 „Die Verbindung“: „Was ein Strom können muss“, „Ein Typ für alle Ströme“, „Viele Puffer durch eine virtuelle Funktion“, „Ausnahmen beim Starten einer Operation“, „Die In-Memory-Pipe“. Kapitel 14 „C++-Techniken“: „`any_stream`: Laufzeit-Polymorphie mit Abkürzung“. Kapitel 16 „Entscheidungen und Funde“: E35, E36, E64, F20, F42.]
 
 == Station 40: Die Tests als Werkzeug
 
