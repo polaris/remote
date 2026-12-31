@@ -130,7 +130,7 @@ Die Tabelle zeigt, welches Ereignis welchen Teil des Zustands ändert. Die folge
 
 `run` liest Nachrichten und gibt jede an `dispatch`, bis die Verbindung endet. Vor jedem Lesen fragt es `must_pause_reading()`, ob es am Limit der Aufrufe in Bearbeitung warten muss (@kap-sitzung-gegendruck); dann wartet es auf `read_gate_`. `as_tuple` macht aus dem geweckten Warten, das mit `operation_aborted` endet, einen Rückgabewert statt einer Ausnahme. Wurde die Sitzung geschlossen, während der Leser wartete, endet die Schleife mit `operation_aborted`.
 
-Jeder Fehler beendet die Schleife. Ein `system_error` bringt seinen Code mit: einen Transportfehler, `message_too_large` oder `protocol_error` aus der Verbindung, `too_many_refusals` aus `refuse` (@kap-sitzung-ablehnungen). Jede andere Ausnahme übersetzt `error_code_for`, `bad_alloc` etwa in `not_enough_memory`. Ist vorher ein Schreibvorgang gescheitert, zählt dessen Fehler, denn dann endete das Lesen nur, weil die Verbindung geschlossen wurde (@kap-fehler-verbindung). Danach räumt `run` auf und gibt den Grund zurück (@kap-sitzung-ende).
+Jeder Fehler beendet die Schleife. Ein `system_error` bringt seinen Code mit: einen Transportfehler, `message_too_large` oder `protocol_error` aus der Verbindung, `too_many_refusals` aus `refuse` (@kap-sitzung-ablehnungen). Jede andere Ausnahme übersetzt `error_code_for`, `bad_alloc` etwa in `not_enough_memory`. Wirft ein Strom beim Starten des Lesens, macht schon `any_stream` daraus den Fehler, mit dem das Lesen endet, denn diese Ausnahme entstünde außerhalb des Rumpfs der Coroutine (@kap-verbindung-strom-ausnahmen). Ist vorher ein Schreibvorgang gescheitert, zählt dessen Fehler, denn dann endete das Lesen nur, weil die Verbindung geschlossen wurde (@kap-fehler-verbindung). Danach räumt `run` auf und gibt den Grund zurück (@kap-sitzung-ende).
 
 #auszug("src/session.cpp", "void session::dispatch(msgpack::object_handle handle) {", markiert: ("if (draining_ || in_flight_ >= max_in_flight_) {", "incoming_.try_emplace(req->msgid, call.get());"))
 
@@ -246,12 +246,12 @@ Ein Stream ist für die ausgehende Hälfte ein Aufruf mit langer Antwort: Er ist
 
 Für jeden Aufruf der anderen Seite, der einen Platz findet, legt `dispatch` eine `incoming_call` an:
 
-#auszug("include/remote/detail/session.h", "    const std::weak_ptr<session> owner;", bis: "    std::optional<boost::asio::steady_timer> credit_signal;")
+#auszug("include/remote/detail/session.h", "    const std::weak_ptr<session> owner;", bis: "    std::weak_ptr<void> unwritten_items;")
 
 - `owner` verweist schwach auf die Sitzung. Daraus entsteht der Peer, mit dem ein Handler die andere Seite ruft, und ein Peer hält die Verbindung nicht am Leben (@kap-peer-lebensdauer).
 - `message` besitzt die Zone, in die `method` und `params` zeigen. Die Argumente werden erst im Handler umgewandelt, und bis dahin muss die Zone leben (@kap-lebensdauer-msgpack).
 - `context` ist der Kontext, den ein Handler bekommt, wenn er einen `remote::context &` nimmt (@kap-peer-kontext).
-- `cancellation` und `cancelled` dienen dem Abbruch (@kap-sitzung-abbruch), `credit` und `credit_signal` einem Stream, den diese Seite liefert (@kap-streams-schreiber).
+- `cancellation` und `cancelled` dienen dem Abbruch (@kap-sitzung-abbruch), `credit`, `credit_signal` und `unwritten_items` einem Stream, den diese Seite liefert (@kap-streams-schreiber, @kap-streams-schreibfenster). Auf `unwritten_items` verweist ein Token, das den Aufruf über `weak_from_this()` erreicht; dafür erbt `incoming_call` von `enable_shared_from_this`.
 - `place` ist der Platz des Aufrufs unter den Aufrufen in Bearbeitung (@kap-sitzung-gegendruck).
 
 #auszug("src/session.cpp", "incoming_call::incoming_call(session &owner_session, msgpack::object_handle message_handle,", markiert: ("owner_session.begin_in_flight();", "s->end_in_flight();"))
@@ -361,7 +361,7 @@ Geweckt wird der Leser an vier Stellen, und jedes Mal prüft er seine Bedingung 
 
 === Warum der Leser manchmal weiterlesen muss
 
-Der Leser pausiert nicht, solange diese Seite auf eigene Antworten wartet (`waiting_calls_`) oder ein Stream, den sie liefert, auf Kredit (`credit_waiters_`). Beides kann nur er empfangen. Ein Handler, der die andere Seite zurückruft, bekäme sonst seine Antwort nie: Er hält einen Platz, sein Rückruf wartet auf eine Antwort, und die liegt ungelesen im Strom, weil der Leser am Limit pausiert. @abb-verklemmung zeigt den Test „calls beyond max_in_flight are refused while the connection waits for a response“ mit `max_in_flight = 1`.
+Der Leser pausiert nicht, solange diese Seite auf eigene Antworten wartet (`waiting_calls_`) oder ein Stream, den sie liefert, auf Kredit (`credit_waiters_`). Beides kann nur er empfangen. Wartet ein Stream nur darauf, dass seine Elemente geschrieben werden, pausiert der Leser trotzdem, denn dafür braucht es ihn nicht (@kap-streams-schreibfenster). Ein Handler, der die andere Seite zurückruft, bekäme sonst seine Antwort nie: Er hält einen Platz, sein Rückruf wartet auf eine Antwort, und die liegt ungelesen im Strom, weil der Leser am Limit pausiert. @abb-verklemmung zeigt den Test „calls beyond max_in_flight are refused while the connection waits for a response“ mit `max_in_flight = 1`.
 
 #figure(
   sequenz(
@@ -407,7 +407,7 @@ Eine Anfrage bekommt eine Fehlerantwort mit `overloaded`, beim Auslaufen mit `sh
 
 Auch Ablehnungen kosten Speicher: Jede steht in der Queue der Verbindung, bis sie geschrieben ist, und belegt keinen Platz. Wartet diese Seite auf eine Antwort, die nie kommt, oder liefert sie einen Stream, dessen Leser keinen Kredit nachgibt, liest sie weiter. Wie viele Ablehnungen dann auflaufen, bestimmt eine Gegenseite, die Anfragen schickt, aber nichts liest. Im ersten Fall endet das spätestens mit der Frist des eigenen Aufrufs (`call_timeout`): Dann zählt er nicht mehr zu `waiting_calls_`, und der Leser pausiert wieder. Im zweiten Fall hat es die Gegenseite allein in der Hand, denn sie ist der Leser des Streams und bestimmt, wann Kredit kommt. In 0.4.0 konnte so jeder Client einen Server, der Stream-Prozeduren anbietet, zum Puffern ohne Grenze bringen (F34).
 
-Seither zählt `refuse` die Ablehnungen, die noch in der Queue stehen, und schließt die Verbindung, bevor es mehr als `max_queued_refusals` werden, voreingestellt 65 536. Einen Zähler braucht es dafür nicht. Jede Ablehnung nimmt als `keep_alive` eine Kopie von `refusal_token_` mit, einem `shared_ptr`, den die Sitzung beim Anlegen erzeugt. Die Verbindung gibt `keep_alive` frei, sobald die Nachricht geschrieben oder verworfen ist, wie den Platz einer Antwort (@kap-verbindung-senden). Die Kopien neben der der Sitzung sind also genau die Ablehnungen in der Queue: `use_count() - 1`. Zählte die Sitzung selbst, müsste die Verbindung ihr das Schreiben jeder Ablehnung melden.
+Seither zählt `refuse` die Ablehnungen, die noch in der Queue stehen, und schließt die Verbindung, bevor es mehr als `max_queued_refusals` werden, voreingestellt 65 536. Einen Zähler braucht es dafür nicht. Jede Ablehnung nimmt als `keep_alive` eine Kopie von `refusal_token_` mit, einem `shared_ptr`, den die Sitzung beim Anlegen erzeugt. Die Verbindung gibt `keep_alive` frei, sobald die Nachricht geschrieben oder verworfen ist, wie den Platz einer Antwort (@kap-verbindung-senden). Die Kopien neben der der Sitzung sind also genau die Ablehnungen in der Queue: `use_count() - 1`. Zählte die Sitzung selbst, müsste die Verbindung ihr das Schreiben jeder Ablehnung melden. Mit demselben Muster zählt ein Stream seine ungeschriebenen Elemente (@kap-streams-schreibfenster).
 
 Ist das Budget erschöpft, wirft `refuse` eine `system_error` mit `too_many_refusals`. Sie verlässt `dispatch` und beendet die Leseschleife, die die Verbindung schließt und die Aufrufe dieser Seite mit diesem Code scheitern lässt (@kap-sitzung-ende). Die Gegenseite erfährt den Grund nicht. Ihn ihr zu schicken hätte keinen Sinn, denn sie liest ja nicht: Ihre Verbindung schließt sich, und ihre Aufrufe scheitern mit einem Transportfehler wie `eof`. Die Voreinstellung lässt Raum für die Ablehnungen mehrerer Lesevorgänge. Eine Gegenseite, die ihre Ablehnungen liest, erreicht die Grenze nicht; der Test „refusals that the other side reads do not add up“ zeigt das sogar mit einem Budget von 1.
 
@@ -539,7 +539,7 @@ Streams nutzen dieselben Tabellen und dieselbe Leseschleife wie Aufrufe; @kap-st
 - `on_item` legt ein Element in den Puffer des lesenden Streams. Kommen mehr Elemente als Kredit, scheitert der Stream mit `protocol_error`, und die andere Seite bekommt `remote.cancel` (#ort("src/session.cpp", "void session::on_item(")).
 - `grant_credit` gewährt neuen Kredit, sobald der Leser ein halbes Fenster genommen hat (#ort("src/session.cpp", "void session::grant_credit(pending_call &call) noexcept {"), @kap-streams-kredit).
 - `on_credit` addiert gewährten Kredit, ohne überzulaufen, und weckt einen Stream, der darauf wartet (#ort("src/session.cpp", "void session::on_credit(")).
-- `await_credit` lässt einen Stream, den diese Seite liefert, auf Kredit warten und zählt ihn in `credit_waiters_`, damit der Leser nicht pausiert (#ort("src/session.cpp", "boost::asio::awaitable<void> session::await_credit(")).
+- `await_credit` lässt einen Stream, den diese Seite liefert, auf Kredit oder auf das Schreiben seiner Elemente warten. Fehlt ihm Kredit, zählt es ihn in `credit_waiters_`, damit der Leser nicht pausiert (#ort("src/session.cpp", "boost::asio::awaitable<void> session::await_credit(")).
 
 #fragen(
   [Wodurch unterscheiden sich Client und Server noch, wenn beide dieselbe Sitzung verwenden, und warum können beide gleichzeitig Aufrufe mit der ID 0 haben?],

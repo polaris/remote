@@ -70,7 +70,7 @@
 
 = Überblick <kap-ueberblick>
 
-Dieses Handbuch beschreibt `remote` als Ganzes: welche Teile es gibt, wie sie zusammenspielen, nach welchen Algorithmen sie arbeiten und warum sie so gebaut sind. Es zeigt den Stand nach der Version 0.4.0, mit den Korrekturen, die seither auf `master` liegen und noch in keiner Version erschienen sind (F34 bis F40 in @kap-entscheidungen). Es ist nach Themen gegliedert und zitiert den Code direkt aus dem Repository. Die Auszüge werden beim Übersetzen des Handbuchs aus den Quelldateien gelesen, die Zeilennummern stimmen also immer mit dem Stand überein, aus dem das PDF entstand. Dasselbe gilt für die Zahlen von Zeilen und Tests in diesem Kapitel.
+Dieses Handbuch beschreibt `remote` als Ganzes: welche Teile es gibt, wie sie zusammenspielen, nach welchen Algorithmen sie arbeiten und warum sie so gebaut sind. Es zeigt den Stand nach der Version 0.4.0, mit den Korrekturen, die seither auf `master` liegen und noch in keiner Version erschienen sind (F34 bis F44 in @kap-entscheidungen). Es ist nach Themen gegliedert und zitiert den Code direkt aus dem Repository. Die Auszüge werden beim Übersetzen des Handbuchs aus den Quelldateien gelesen, die Zeilennummern stimmen also immer mit dem Stand überein, aus dem das PDF entstand. Dasselbe gilt für die Zahlen von Zeilen und Tests in diesem Kapitel.
 
 Neben dem Handbuch gibt es eine geführte Tour durch den Code (`docs/tour/tour.typ`), und dieselbe Tour als CodeTour für VS Code (`.tours/remote.tour`). Sie geht die Dateien in einer festen Reihenfolge durch, Station für Station, und verweist für die Hintergründe auf die Kapitel hier. Wer den Code zum ersten Mal liest, beginnt am besten mit diesem Kapitel, macht dann die Tour und liest danach die Kapitel, die ihn interessieren.
 

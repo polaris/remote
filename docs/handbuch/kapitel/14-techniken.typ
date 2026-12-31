@@ -153,9 +153,9 @@ Die Funktionen erreichen das Objekt über `std::launder`. Der Zeiger auf den Puf
 
 === `any_stream`: Laufzeit-Polymorphie mit Abkürzung
 
-#auszug("include/remote/detail/any_stream.h", "    auto async_read_some(const MutableBufferSequence &buffers, Token &&token) {", zeilen: 11)
+#auszug("include/remote/detail/any_stream.h", "    auto async_read_some(const MutableBufferSequence &buffers, Token &&token) {", zeilen: 13)
 
-Eine Verbindung über beliebige Ströme ließe sich auch als Template bauen. Dann stünde der Code der Verbindung in Headern und würde in jedem Programm für jeden Stromtyp neu übersetzt. Typlöschung hält ihn in der Bibliothek, kostet aber je Lese- und Schreibvorgang einen indirekten Aufruf und einen typgelöschten Completion Handler mit typgelöschtem Executor. Das sind etwa fünf Prozent des Durchsatzes kleiner Aufrufe. TCP, der häufige Fall, zahlt das nicht, denn `any_stream` hält einen `tcp::socket` direkt in einem `std::optional` und fragt bei jedem Vorgang, ob es ihn gibt.
+Eine Verbindung über beliebige Ströme ließe sich auch als Template bauen. Dann stünde der Code der Verbindung in Headern und würde in jedem Programm für jeden Stromtyp neu übersetzt. Typlöschung hält ihn in der Bibliothek, kostet aber je Lese- und Schreibvorgang einen indirekten Aufruf und einen typgelöschten Completion Handler mit typgelöschtem Executor. Das sind etwa fünf Prozent des Durchsatzes kleiner Aufrufe. TCP, der häufige Fall, zahlt das nicht, denn `any_stream` hält einen `tcp::socket` direkt in einem `std::optional` und fragt bei jedem Vorgang, ob es ihn gibt. Beide Wege laufen durch `start`, das Ausnahmen beim Starten in Fehlercodes verwandelt, auf dem gelöschten Weg zusammen mit dem Modell. Dafür gibt es dem Strom den Handler in einer Hülle, `watched_handler`, und eine Hülle muss weiterreichen, was am Handler hängt: Executor, Allocator, Cancellation Slot und Immediate Executor über eine Spezialisierung von `boost::asio::associator`, den Hinweis auf eine Fortsetzung über `asio_handler_is_continuation` (@kap-verbindung-strom-ausnahmen).
 
 `any_stream` ist selbst ein Ein-/Ausgabe-Objekt im Sinne von Asio: Seine Operationen nehmen jedes Completion Token, weil `async_initiate` eine Initiierungsfunktion mit dem Token verbindet (@kap-verbindung-strom).
 

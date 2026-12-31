@@ -240,7 +240,7 @@ Kopf und Nutzlast beginnen leer, mit `sbuffer{0}`, das nichts anfordert. Ein `ms
 
 === Alles auf einmal schreiben
 
-#auszug("src/connection.cpp", "void connection::send(outgoing_message outgoing) {", zeilen: 34, markiert: ("writing_.swap(queue_);", "boost::asio::async_write(stream_,"))
+#auszug("src/connection.cpp", "void connection::send(outgoing_message outgoing) {", zeilen: 44, markiert: ("writing_.swap(queue_);", "boost::asio::async_write(stream_,", "fail(error_code_for(std::current_exception()));"))
 
 Das Senden folgt einem verbreiteten Muster für Asio, einer Queue mit höchstens einem Schreibvorgang unterwegs, erweitert um das Sammeln (@abb-gather):
 
@@ -248,6 +248,7 @@ Das Senden folgt einem verbreiteten Muster für Asio, einer Queue mit höchstens
 - `write_queued()` nimmt *alles*, was in `queue_` steht, auf einmal: `swap` tauscht die beiden Vektoren, sodass die wartenden Nachrichten in `writing_` liegen und `queue_` leer ist. Dann legt es für jede Nachricht einen Puffer für den Kopf an und je einen für die Nutzlasten, sofern sie nicht leer sind, und schreibt alle Puffer mit einem einzigen `async_write`. Asio gibt die Puffer als einen sammelnden Schreibvorgang an das Betriebssystem weiter, bei einem Socket unter POSIX mit `sendmsg` und unter Windows mit `WSASend`, jeweils mit einem Array von Puffern; kopiert wird nichts.
 - Während geschrieben wird, wächst nur `queue_`, nicht `writing_`. Die Nachrichten in `writing_` besitzen die Bytes, auf die `buffers_` zeigt, und ein nicht leeres `writing_` zeigt `send()` an, dass schon geschrieben wird. Ein eigenes Flag braucht es nicht.
 - `async_write` kopiert die Pufferfolge, die es bekommt. Ein `std::span` über `buffers_` ist billig zu kopieren, und `buffers_` ändert sich nicht, solange geschrieben wird.
+- Startet der Schreibvorgang nicht, fängt `write_queued()` die Ausnahme. Das kann Speichermangel beim Anlegen der Puffer sein oder ein Strom, der den Handler übernimmt und trotzdem wirft; jede andere Ausnahme eines Stroms macht schon `any_stream` zu dem Fehler, mit dem der Schreibvorgang endet (@kap-verbindung-strom-ausnahmen). Weitergeben darf `write_queued()` die Ausnahme nicht. Es läuft in dem, der sendet, oft in der Coroutine, die einen Aufruf bedient, und deren Abschluss-Handler verwirft Ausnahmen. Bis nach 0.4.0 blieb `writing_` dann gefüllt, `send()` hielt die Verbindung für beschäftigt, und sie schrieb nie wieder (F43). Jetzt leert der `catch` `writing_`, denn auf diese Nachrichten verweist kein Schreibvorgang, und schließt die Verbindung über `fail()` mit dem Fehlercode der Ausnahme. Die Leseschleife meldet ihn als Grund (Test „a connection whose stream throws when a response is written closes“).
 
 #figure(
   cetz.canvas(length: 1cm, {
@@ -279,7 +280,11 @@ Das Senden folgt einem verbreiteten Muster für Asio, einer Queue mit höchstens
 
 #auszug("src/connection.cpp", "void connection::written(const boost::system::error_code &ec) {", markiert: ("writing_.clear();",))
 
-Ist der Schreibvorgang fertig, gibt `written()` die geschriebenen Nachrichten frei. Damit enden auch ihre `keep_alive`-Token, und mit ihnen werden die Plätze beantworteter Aufrufe frei. Steht inzwischen wieder etwas in `queue_`, geht es sofort mit dem nächsten Schreibvorgang hinaus. Bei einem Fehler leert `written()` die Queue und schließt die Verbindung. War sie bis dahin offen, merkt es sich den Fehler in `write_error_`. Ein Lesen, das gerade wartet, endet dann mit `operation_aborted`, und die Leseschleife meldet statt dessen den Fehler des Schreibens, den sie über `write_error()` erfährt (@kap-fehler-verbindung). Ein Schreibvorgang, der scheitert, weil diese Seite die Verbindung schon geschlossen hat, ist Folge, nicht Ursache, und wird nicht gemerkt. Der Handler hält mit `shared_from_this()` die Verbindung am Leben, solange geschrieben wird.
+Ist der Schreibvorgang fertig, gibt `written()` die geschriebenen Nachrichten frei. Damit enden auch ihre `keep_alive`-Token: Die Plätze beantworteter Aufrufe werden frei, das Budget für Ablehnungen auch, und ein Stream, dessen Elemente sein Fenster füllten, darf weiter (@kap-streams-schreibfenster). Steht inzwischen wieder etwas in `queue_`, geht es sofort mit dem nächsten Schreibvorgang hinaus. Bei einem Fehler ruft `written()` `fail()` auf, wie `write_queued()`, wenn ein Schreibvorgang nicht startet:
+
+#auszug("src/connection.cpp", "void connection::fail(const boost::system::error_code &ec) {")
+
+`fail()` leert die Queue und schließt die Verbindung. War sie bis dahin offen, merkt es sich den Fehler in `write_error_`. Ein Lesen, das gerade wartet, endet dann mit `operation_aborted`, und die Leseschleife meldet statt dessen den Fehler des Schreibens, den sie über `write_error()` erfährt (@kap-fehler-verbindung). Ein Schreibvorgang, der scheitert, weil diese Seite die Verbindung schon geschlossen hat, ist Folge, nicht Ursache, und wird nicht gemerkt. Der Handler hält mit `shared_from_this()` die Verbindung am Leben, solange geschrieben wird.
 
 Bis 0.3.0 lag die Queue in einer `std::deque`, weil das Schreiben eine Referenz auf das vordere Element hielt, während `send()` hinten anhängte. Seit das Schreiben ganze Schübe per `swap` übernimmt, hält niemand mehr eine Referenz in die Queue, und zwei Vektoren genügen. Der Tausch behält die Kapazität beider Vektoren, sodass im eingeschwungenen Zustand weder Queue noch Pufferliste Speicher anfordern.
 
@@ -325,7 +330,7 @@ Ein Socket wird zuerst in beide Richtungen heruntergefahren, damit TCP sein FIN 
 
 === Ein Typ für alle Ströme
 
-#auszug("include/remote/detail/any_stream.h", "/// Any stream that satisfies async_stream, behind one type.", zeilen: 22)
+#auszug("include/remote/detail/any_stream.h", "/// Any stream that satisfies async_stream, behind one type.", zeilen: 25)
 
 `any_stream` hat zwei Wege (@abb-any-stream). Ein TCP-Socket liegt direkt in einem `std::optional`, und Lesen und Schreiben rufen ihn ohne Umweg auf. Jeder andere Strom liegt hinter einer virtuellen Schnittstelle `base`, die das Template `model<Stream>` umsetzt. Die virtuellen Funktionen nehmen feste Typen: einen `mutable_buffer` zum Lesen, eine `buffer_list` zum Schreiben und einen `any_completion_handler`, der jeden Completion Handler aufnimmt, samt zugeordnetem Executor und Cancellation Slot.
 
@@ -369,7 +374,47 @@ Zwei Größen gibt es aus zwei Gründen. `buffer_list` fasst 64 Puffer, so viele
 
 #auszug("include/remote/detail/any_stream.h", "        void async_write_some(const buffer_list &buffers, handler_type handler) override {")
 
-Gelesen wird immer nur in einen Puffer, den des Unpackers. `any_stream::async_read_some` reicht deshalb nur den ersten Puffer der Folge weiter (`first_buffer`).
+Gelesen wird immer nur in einen Puffer, den des Unpackers. `any_stream::async_read_some` reicht deshalb nur den ersten Puffer der Folge weiter (`first_buffer`). Den `try`-Block um den Aufruf des Stroms erklärt der nächste Abschnitt.
+
+=== Ausnahmen beim Starten einer Operation <kap-verbindung-strom-ausnahmen>
+
+Eine asynchrone Operation meldet ihre Fehler über den Handler. Werfen kann sie trotzdem, beim Starten, bevor sie den Handler übernommen hat. Ein Socket legt seine Operation mit dem Allocator des Handlers an, bevor er den Handler in sie verschiebt; fehlt der Speicher, wirft er `bad_alloc`. Ein eigener Strom kann werfen, was er will.
+
+Bei `co_await` ist das tückisch. Asio startet die Operation, auf die eine Coroutine wartet, erst, wenn die Coroutine angehalten ist: `awaitable_frame_base::resume()` ruft nach `coro_.resume()` die Funktion auf, die die Operation startet, ohne `try`. Eine Ausnahme entsteht dort außerhalb des Rumpfs der Coroutine. Kein `catch` der Coroutine sieht sie, sie verlässt `run()` des `io_context`, und die Coroutine wird nie fortgesetzt. Für die Leseschleife hieß das bis nach 0.4.0: Die Verbindung blieb offen, kein wartender Aufruf scheiterte, und `session::run` gab keinen Grund zurück (F42).
+
+`any_stream` lässt deshalb keine solche Ausnahme hinaus. Beide Operationen starten über `start`:
+
+#auszug("include/remote/detail/any_stream.h", "    void start(Handler handler, Start start_operation) {", davor: 7, markiert: ("watched_handler<Handler> watched{std::move(handler), taken};", "throw;   // nothing is left here to complete", "complete_with(std::move(watched.handler()), std::current_exception(), get_executor());"))
+
+`start` gibt dem Strom nicht den Handler selbst, sondern einen `watched_handler`, der ihn enthält. Ob der Strom ihn schon übernommen hat, verrät der erste Move:
+
+#auszug("include/remote/detail/any_stream.h", "/// A completion handler that tells whether the operation it is given to has taken it: its first", bis: "};", markiert: ("*std::exchange(other.taken_, nullptr) = true;",))
+
+Hat der Strom den Handler noch nicht übernommen, als er warf, schließt `complete_with` die Operation mit dem Fehlercode der Ausnahme ab, als hätte der Strom sie scheitern lassen: `bad_alloc` wird `errc::not_enough_memory`, jede andere fremde Ausnahme `errc::io_error` (`error_code_for`, @kap-fehler-verbindung). Die Leseschleife bekommt den Fehler wie jeden anderen aus `receive()`, nun im Rumpf der Coroutine, und beendet die Sitzung geordnet. Hat der Strom den Handler übernommen und wirft trotzdem, verletzt er die Regeln von Asio, und hier bleibt nichts abzuschließen: `start` wirft weiter. Beim Schreiben fängt `write_queued()` auch das (@kap-verbindung-senden); beim Lesen verlässt die Ausnahme dann weiterhin `run()`.
+
+#auszug("include/remote/detail/any_stream.h", "void complete_with(Handler handler,", davor: 6)
+
+Den Handler ruft `complete_with` nie direkt auf. Ein Handler darf nicht in der Funktion laufen, die seine Operation startet, sonst liefe er vor dem Code, der nach dem Start folgt, und womöglich mitten in einem Lock des Aufrufers. Asio kennt den Fall von Operationen, die sofort fertig sind, etwa einem Lesen in einen leeren Puffer, und gibt dafür jedem Handler einen zugeordneten _Immediate Executor_. Voreingestellt ist der Executor des Ein-/Ausgabe-Objekts mit der Eigenschaft `blocking.never`: `dispatch` reiht den Handler dort ein, statt ihn auszuführen, und von dort läuft er auf seinem eigenen Executor weiter, bei der Leseschleife also auf dem Strand. `complete_with` folgt diesem Weg, damit sich eine Operation, die beim Starten scheitert, verhält wie eine, die Asio sofort abschließt.
+
+Der `watched_handler` darf nichts verbergen, was am Handler hängt. Asio fragt einen Handler über Assoziatoren nach seinem Executor, Allocator, Cancellation Slot und Immediate Executor. Eine partielle Spezialisierung von `boost::asio::associator` reicht jede dieser Fragen an den inneren Handler weiter:
+
+#auszug("include/remote/detail/any_stream.h", "struct boost::asio::associator<Associator, remote::detail::watched_handler<Handler>, DefaultCandidate>", davor: 3)
+
+Ohne sie legte der Socket die Operation nicht mit dem Allocator des Handlers an, und ein Abbruch erreichte sie nicht. Dasselbe gilt für den Hinweis, dass ein Handler eine laufende Operation fortsetzt, etwa als nächster Schritt eines `async_write`. Asio fragt danach über die freie Funktion `asio_handler_is_continuation` und reiht den Abschluss dann ohne Lock ein. `watched_handler` reicht auch diese Frage weiter, wie Asios eigene Hüllen `append` und `as_tuple` (#ort("include/remote/detail/any_stream.h", "bool asio_handler_is_continuation(watched_handler<Handler> *watched) {")). Der Test „a watched handler continues what the handler inside continues“ prüft das, denn ohne Weiterreichen bliebe alles richtig und würde nur langsamer. Im Benchmark unterschieden sich die Stände vor und nach der Änderung nicht.
+
+Auf dem typgelöschten Weg steckt der `watched_handler` schon in einem `any_completion_handler`, wenn `model` den eigenen Strom aufruft; der Move dorthin hat `taken` bereits gesetzt. Ob der Strom den typgelöschten Handler übernommen hat, sieht `model` daran, dass er leer ist:
+
+#auszug("include/remote/detail/any_stream.h", "        void async_read_some(boost::asio::mutable_buffer buffer, handler_type handler) override {", markiert: ("if (!handler) {",))
+
+Scheitert schon das Anlegen des `any_completion_handler` am Speicher, ist `taken` noch nicht gesetzt, und `start` schließt mit dem ursprünglichen Handler ab. Die Tests „an operation that a stream throws from when it starts completes with the error code for that“ und „a socket operation that cannot allocate completes with not_enough_memory“ prüfen beide Wege; im zweiten scheitert die erste Speicheranforderung eines Allocators, den `bind_allocator` an den Handler bindet. Der Test „a connection whose stream throws when a read starts tells why it ended“ zeigt das Ganze an einer Verbindung, deren zweites Lesen wirft: Die Ausnahme verlässt `poll()` nicht mehr, und der Aufruf des Servers über diese Verbindung scheitert mit dem Code der Ausnahme.
+
+#entscheidung(
+  [Ausnahmen beim Starten in Fehlercodes verwandeln],
+  lage: [Eine Operation kann beim Starten werfen, etwa `bad_alloc`. Bei `co_await` geschieht das außerhalb des Rumpfs der Coroutine; die Ausnahme verließe `run()` des `io_context`, und die Leseschleife stünde für immer (F42).],
+  optionen: [(a) Hinnehmen und dokumentieren. (b) In der Leseschleife fangen. Das geht nicht: Die Ausnahme entsteht nach ihrem Rumpf, in der Maschinerie von Asio. (c) In `any_stream` fangen und die Operation mit dem Fehlercode abschließen, wenn der Handler noch da ist.],
+  wahl: [(c). Jeder Strom läuft durch `any_stream`, also deckt eine Stelle beide Richtungen und alle Ströme ab, und die Leseschleife sieht den Fehler, wo sie Fehler erwartet. Ob der Handler noch da ist, verrät sein erster Move; was der Strom übernommen hat, kann nur er abschließen.],
+  beleg: [#ort("include/remote/detail/any_stream.h", "void start(Handler handler, Start start_operation) {"). Tests: „an operation that a stream throws from when it starts completes with the error code for that“, „a socket operation that cannot allocate completes with not_enough_memory“, „a connection whose stream throws when a read starts tells why it ended“.],
+)
 
 == Die In-Memory-Pipe <kap-verbindung-pipe>
 
@@ -474,7 +519,9 @@ Seit 0.4.0 räumt ein Dienst des Execution Context auf, wie Asio es für seine e
   [Was sieht der Aufrufer, wenn die andere Seite seine Nachricht wegen ihrer Größe ablehnt, und warum?],
   [Warum verweisen nur Werte ab 64 KiB in den Lesepuffer?],
   [Warum darf auf einem Strom nur ein Schreibvorgang gleichzeitig laufen, und wie gehen trotzdem viele Nachrichten auf einmal hinaus?],
+  [Was geschieht, wenn ein Schreibvorgang nicht startet, und warum darf `write_queued()` die Ausnahme nicht weitergeben?],
   [Was unterscheidet `close()` von `close_when_written()`, und wer braucht das zweite?],
   [Warum hält `any_stream` einen TCP-Socket direkt und jeden anderen Strom hinter einer virtuellen Schnittstelle?],
+  [Warum fängt `any_stream` Ausnahmen beim Starten einer Operation, statt sie der Leseschleife zu überlassen, und woran erkennt es, ob es die Operation noch abschließen kann?],
   [Warum braucht die In-Memory-Pipe einen Dienst ihres Execution Context, ein Socket aber nicht?],
 )

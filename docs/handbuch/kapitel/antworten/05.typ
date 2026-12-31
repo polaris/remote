@@ -30,14 +30,22 @@ Ein Verweis hält den ganzen Puffer fest, solange die Nachricht lebt. Bei kleine
 `async_write` besteht aus mehreren `async_write_some`. Zwei gleichzeitige können ihre Teile verschränken, und auf der Leitung lägen Bruchstücke zweier Nachrichten durcheinander. Deshalb sammelt `send()` in `queue_`, solange geschrieben wird. Ist der Schreibvorgang fertig, übernimmt `write_queued()` alles Gesammelte per `swap` nach `writing_` und schreibt es mit einem einzigen `async_write` über viele Puffer, die direkt auf Köpfe und Nutzlasten zeigen: ein sammelndes Schreiben (Gather-Write) ohne Kopie.
 ]
 
-#fa(8)[Was unterscheidet `close()` von `close_when_written()`, und wer braucht das zweite?][
+#fa(8)[Was geschieht, wenn ein Schreibvorgang nicht startet, und warum darf `write_queued()` die Ausnahme nicht weitergeben?][
+Startet ein Schreibvorgang nicht, weil die Puffer keinen Speicher bekommen oder ein Strom den Handler übernimmt und trotzdem wirft, fängt `write_queued()` die Ausnahme, leert `writing_` und schließt die Verbindung über `fail()` mit dem Fehlercode der Ausnahme; die Leseschleife meldet ihn den wartenden Aufrufen. Jede andere Ausnahme eines Stroms verwandelt schon `any_stream` in den Fehler, mit dem der Schreibvorgang endet. Weitergeben darf `write_queued()` nichts, denn es läuft in dem, der sendet, oft in der Coroutine, die einen Aufruf bedient, und deren Abschluss-Handler verwirft Ausnahmen. Bis nach 0.4.0 blieb `writing_` dann gefüllt; `send()` hielt die Verbindung für beschäftigt, und sie schrieb nie wieder (F43).
+]
+
+#fa(9)[Was unterscheidet `close()` von `close_when_written()`, und wer braucht das zweite?][
 `close()` schließt den Strom sofort; ein laufender Schreibvorgang scheitert, und die Queue verfällt. `close_when_written()` verwirft nur neue Nachrichten und schließt, sobald alles Eingereihte geschrieben ist. Die auslaufende Sitzung beim sanften Stoppen eines Servers braucht das, damit ihre letzten Ablehnungen mit `shutting_down` die andere Seite noch erreichen.
 ]
 
-#fa(9)[Warum hält `any_stream` einen TCP-Socket direkt und jeden anderen Strom hinter einer virtuellen Schnittstelle?][
+#fa(10)[Warum hält `any_stream` einen TCP-Socket direkt und jeden anderen Strom hinter einer virtuellen Schnittstelle?][
 Die virtuelle Schnittstelle erlaubt es, Verbindung und Sitzung einmal in der Bibliothek zu übersetzen, statt sie als Templates in jedem Programm für jeden Stromtyp neu zu erzeugen. Sie kostet je Lesen und Schreiben einen indirekten Aufruf und einen typgelöschten Completion Handler, etwa fünf Prozent Durchsatz bei kleinen Aufrufen. TCP ist der häufige Fall und zahlt diesen Preis dank der Abkürzung nicht.
 ]
 
-#fa(10)[Warum braucht die In-Memory-Pipe einen Dienst ihres Execution Context, ein Socket aber nicht?][
+#fa(11)[Warum fängt `any_stream` Ausnahmen beim Starten einer Operation, statt sie der Leseschleife zu überlassen, und woran erkennt es, ob es die Operation noch abschließen kann?][
+Bei `co_await` startet Asio die Operation erst, wenn die Coroutine angehalten ist, in `awaitable_frame_base::resume()` und außerhalb ihres Rumpfs. Kein `catch` der Leseschleife sieht eine Ausnahme von dort; sie verließe `run()` des `io_context`, und die Leseschleife würde nie fortgesetzt (F42). `any_stream` gibt dem Strom deshalb einen `watched_handler`, dessen erster Move ein Flag setzt. Wirft der Strom, bevor er den Handler übernommen hat, ist der Handler noch da, und `complete_with` schließt die Operation über den Immediate Executor des Handlers mit dem Code ab, den `error_code_for` liefert. Hat er ihn übernommen, kann nur er ihn abschließen, und `start` wirft weiter. Auf dem typgelöschten Weg erkennt `model` dasselbe daran, dass der `any_completion_handler` leer ist.
+]
+
+#fa(12)[Warum braucht die In-Memory-Pipe einen Dienst ihres Execution Context, ein Socket aber nicht?][
 Die wartenden Operationen eines Sockets gehören dem `io_context`, der sie beim Zerstören mitnimmt. Eine Pipe hält ihre wartenden Operationen selbst, und eine wartende Leseoperation besitzt über ihren Handler die Coroutine, die Sitzung, die Verbindung und damit die Pipe. Diesen Kreis bricht nichts auf. Der `pipe_service` sammelt beim Herunterfahren des Kontexts alle Pipes ein und zerstört ihre wartenden Operationen, ohne die Handler aufzurufen, wie Asio es mit seinen eigenen Operationen tut.
 ]

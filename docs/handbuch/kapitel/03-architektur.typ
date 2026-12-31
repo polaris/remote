@@ -205,7 +205,7 @@ Die übrigen Griffe entscheiden anders, und jedes Mal passt die Wahl zu dem, was
 
 Alle Coroutinen von `client_impl`, `server_impl` und `session` sind statische Methoden. Die ihr Objekt brauchen, nehmen es als ersten Parameter `std::shared_ptr<...> self` per Wert. Die Leseschleife der Sitzung ist ein Beispiel:
 
-#auszug("include/remote/detail/session.h", "static boost::asio::awaitable<boost::system::error_code> run(", davor: 3)
+#auszug("include/remote/detail/session.h", "static boost::asio::awaitable<boost::system::error_code> run(", davor: 3, zeilen: 1)
 
 Eine nicht statische Methode als Coroutine hätte nur den Zeiger `this` in ihrem Frame, ohne Besitz. Ob das Objekt noch lebt, wenn die Coroutine fortsetzt, wäre nicht gesichert. Der Parameter `self` per Wert macht den Besitz sichtbar und erzwingt ihn (@kap-lebensdauer-coroutinen). Nach demselben Muster gebaut sind `client_impl::connect` und `reconnect`, `server_impl::accept` und `stop_gracefully` sowie `session::serve_request`, `serve_notification`, `watch_drain` und `await_credit`. Auch `server::stop_gracefully()` hält sich daran, indem es selbst keine Coroutine ist: Es übergibt nur `impl_` an `server_impl::stop_gracefully`, sodass die Coroutine, die `async_stop` startet, nicht vom Griff abhängt, den der Nutzer zerstören darf. `await_credit` nimmt den Aufruf als rohen Zeiger `incoming_call *`, weil ihn der Frame von `serve_request` besitzt, der auf `await_credit` wartet.
 
