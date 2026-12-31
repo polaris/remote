@@ -416,6 +416,46 @@ bool wait_until(const std::atomic<bool> &flag) {
     return flag;
 }
 
+// An executor of an io_context that pauses in execute() after it has queued the function there,
+// as a thread may be descheduled there, and counts the threads inside execute(). Its other
+// properties are those of the io_context's executor.
+template<typename Inner>
+class pausing_executor {
+public:
+    pausing_executor(Inner inner, std::atomic<int> &inside) noexcept
+            : inner_{std::move(inner)}
+            , inside_{&inside} {
+    }
+
+    template<typename Function>
+    void execute(Function &&function) const {
+        ++*inside_;
+        inner_.execute(std::forward<Function>(function));
+        std::this_thread::sleep_for(50ms);
+        --*inside_;
+    }
+
+    template<typename Property>
+    auto query(const Property &property) const noexcept
+            -> decltype(asio::query(std::declval<const Inner &>(), property)) {
+        return asio::query(inner_, property);
+    }
+
+    template<typename Property>
+    auto require(const Property &property) const
+            -> pausing_executor<std::decay_t<decltype(asio::require(std::declval<const Inner &>(), property))>> {
+        return {asio::require(inner_, property), *inside_};
+    }
+
+    friend bool operator==(const pausing_executor &a, const pausing_executor &b) noexcept {
+        return a.inner_ == b.inner_ && a.inside_ == b.inside_;
+    }
+
+private:
+    Inner inner_;
+    std::atomic<int> *inside_;
+};
+
 // Counts what an allocator allocates, how much of it is still allocated, and how many of the
 // allocations hold the state of a call.
 struct allocation_counts {
@@ -1069,6 +1109,32 @@ TEST_CASE_METHOD(fixture, "calls keep the executor of their completion handler b
                       }));
     other.run_for(test_timeout);
     CHECK(sum == 3);
+}
+
+TEST_CASE_METHOD(fixture, "calls keep the executor of their completion handler busy until they have left it",
+                 "[client][compose]") {
+    connect();
+    const io_threads threads{io, 1};
+
+    // The client's thread pauses in the executor's execute() once it has queued the call's
+    // completion there. run_for() must not return before the thread has left execute(): the
+    // io_context goes once run_for() has returned, and the thread may still use it.
+    asio::io_context other;
+    std::atomic<int> inside{0};
+    std::optional<int> sum;
+    client.async_call(api::add(1, 2), asio::bind_executor(pausing_executor{other.get_executor(), inside},
+                                                          [&](const std::exception_ptr &ex, int value) {
+                                                              CHECK(!ex);
+                                                              sum = value;
+                                                          }));
+    other.run_for(test_timeout);
+    CHECK(sum == 3);
+    CHECK(inside == 0);
+    // Should the thread still be inside, it has to leave before inside goes.
+    const auto give_up = std::chrono::steady_clock::now() + test_timeout;
+    while (inside != 0 && std::chrono::steady_clock::now() < give_up) {
+        std::this_thread::sleep_for(1ms);
+    }
 }
 
 TEST_CASE_METHOD(fixture, "cancellations that race with responses are safe", "[client][cancel][compose]") {

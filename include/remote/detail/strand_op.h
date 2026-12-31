@@ -3,6 +3,7 @@
 
 #include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/associated_allocator.hpp>
+#include <boost/asio/associated_executor.hpp>
 #include <boost/asio/cancellation_type.hpp>
 #include <boost/asio/dispatch.hpp>
 #include <boost/asio/executor_work_guard.hpp>
@@ -195,15 +196,21 @@ template<typename Self, typename State>
 struct wait_step {
     static void run(Self &&self, State &state, const boost::system::error_code &ec) {
         state.end_wait(ec);
-        boost::asio::dispatch(std::move(self));
+        return_step<Self, State>::run(std::move(self), state);
     }
 };
 
 /// Strand: goes back to the handler's executor. Whatever was posted to the strand before this
 /// step has run, the cancellations forwarded to it in particular.
+///
+/// It keeps that executor busy until dispatch() has returned. Once the operation is queued
+/// there, it may run and complete, and the executor's io_context may run out of work and be
+/// destroyed, while this thread is still in dispatch(). Asio keeps the work of its own
+/// operations in the same way.
 template<typename Self, typename State>
 struct return_step {
     static void run(Self &&self, State & /*state*/) {
+        const auto work = boost::asio::make_work_guard(boost::asio::get_associated_executor(self));
         boost::asio::dispatch(std::move(self));
     }
 };
