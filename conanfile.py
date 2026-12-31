@@ -8,7 +8,7 @@ from conan.tools.files import copy, rmdir
 
 class RemoteConan(ConanFile):
     name = "remote"
-    version = "0.3.0"
+    version = "0.4.0"
     license = "MIT"
     url = "https://github.com/polaris/remote"
     description = "Typed msgpack-rpc for C++20, built on Boost.Asio coroutines"
