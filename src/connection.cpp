@@ -9,6 +9,7 @@
 #include <boost/system/system_error.hpp>
 
 #include <algorithm>
+#include <exception>
 #include <span>
 #include <utility>
 
@@ -114,36 +115,40 @@ void connection::write_queued() {
     // completes: they own the bytes that the buffers point to, and their presence tells send()
     // that a write is in flight.
     writing_.swap(queue_);
-    buffers_.clear();
-    for (const auto &queued : writing_) {
-        buffers_.emplace_back(queued.header.data(), queued.header.size());
-        if (queued.payload.size() != 0) {
-            buffers_.emplace_back(queued.payload.data(), queued.payload.size());
+    try {
+        buffers_.clear();
+        for (const auto &queued : writing_) {
+            buffers_.emplace_back(queued.header.data(), queued.header.size());
+            if (queued.payload.size() != 0) {
+                buffers_.emplace_back(queued.payload.data(), queued.payload.size());
+            }
+            if (queued.shared_payload && queued.shared_payload->size() != 0) {
+                buffers_.emplace_back(queued.shared_payload->data(), queued.shared_payload->size());
+            }
         }
-        if (queued.shared_payload && queued.shared_payload->size() != 0) {
-            buffers_.emplace_back(queued.shared_payload->data(), queued.shared_payload->size());
-        }
+        // A span, because async_write copies the buffer sequence it is given; buffers_ itself
+        // does not change while the write is in flight. The completion runs on the strand,
+        // whatever the stream's own executor is.
+        boost::asio::async_write(stream_, std::span<const boost::asio::const_buffer>{buffers_},
+                                 boost::asio::bind_executor(strand_, [self = shared_from_this()](
+                                         const boost::system::error_code &ec, std::size_t /*bytes*/) {
+                                     self->written(ec);
+                                 }));
+    } catch (...) {
+        // Out of memory for the buffers, or a stream that took the handler and threw anyway:
+        // any_stream turns every other exception into the error that the write completes with.
+        // Either way, the write did not start, and nothing refers to the messages. The caller
+        // may be a handler's coroutine, which would drop the exception, so the connection ends
+        // here, and its reader reports why.
+        writing_.clear();
+        fail(error_code_for(std::current_exception()));
     }
-    // A span, because async_write copies the buffer sequence it is given; buffers_ itself does
-    // not change while the write is in flight. The completion runs on the strand, whatever the
-    // stream's own executor is.
-    boost::asio::async_write(stream_, std::span<const boost::asio::const_buffer>{buffers_},
-                             boost::asio::bind_executor(strand_, [self = shared_from_this()](
-                                     const boost::system::error_code &ec, std::size_t /*bytes*/) {
-                                 self->written(ec);
-                             }));
 }
 
 void connection::written(const boost::system::error_code &ec) {
     writing_.clear();
     if (ec) {
-        // A write in flight fails, too, when the connection is closed. Only a write that fails
-        // on an open connection closes it.
-        if (open_) {
-            write_error_ = ec;
-        }
-        queue_.clear();
-        close();
+        fail(ec);
         return;
     }
     if (!queue_.empty()) {
@@ -151,6 +156,16 @@ void connection::written(const boost::system::error_code &ec) {
     } else if (closing_) {
         close();
     }
+}
+
+void connection::fail(const boost::system::error_code &ec) {
+    // A write in flight fails, too, when the connection is closed. Only a write that fails on an
+    // open connection closes it.
+    if (open_) {
+        write_error_ = ec;
+    }
+    queue_.clear();
+    close();
 }
 
 void connection::close_when_written() {

@@ -1503,6 +1503,44 @@ TEST_CASE("a connection whose stream throws when a read starts tells why it ende
     CHECK(callback_outcome == expected);
 }
 
+TEST_CASE("a connection whose stream throws when a response is written closes", "[server]") {
+    bool takes_handler = false;
+    SECTION("a stream that leaves the handler alone") {
+    }
+    SECTION("a stream that takes the handler and throws all the same") {
+        takes_handler = true;
+    }
+
+    asio::io_context io;
+    remote::server server{io.get_executor()};
+    server.add_procedure(api::add, [](int a, int b) { return a + b; });
+    server.start();
+    auto [ours, theirs] = remote::make_pipe(io.get_executor());
+    // The server's first write is the response to add. The coroutine that serves the call starts
+    // it, not the reader, and that coroutine would drop an exception.
+    server.serve(throwing_writes{std::move(theirs), 0, std::make_exception_ptr(std::bad_alloc{}), takes_handler});
+
+    const auto call = api::add(1, 2);
+    const msgpack::sbuffer request = remote::detail::pack_request(0, call.method(), call.params());
+    std::array<char, 64> response{};
+    std::optional<boost::system::error_code> read_outcome;
+    asio::co_spawn(
+            io,
+            [&]() -> asio::awaitable<void> {
+                co_await asio::async_write(ours, asio::buffer(request.data(), request.size()),
+                                           asio::as_tuple(asio::use_awaitable));
+                const auto [ec, bytes] =
+                        co_await ours.async_read_some(asio::buffer(response), asio::as_tuple(asio::use_awaitable));
+                read_outcome = ec;
+            },
+            asio::detached);
+    while (io.poll() != 0) {
+    }
+
+    // The server closed the connection, rather than keep it open with a write that never started.
+    CHECK(read_outcome == asio::error::eof);
+}
+
 TEST_CASE_METHOD(fixture, "stopping a server gracefully lets the calls in flight finish", "[server][stop]") {
     connect();
     std::optional<int> result;

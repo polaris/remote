@@ -47,8 +47,9 @@ public:
 
     bool is_open() const noexcept { return open_; }
 
-    /// The error of a write that failed while the connection was open, and so closed it; none
-    /// otherwise. A read that waits then fails only because the connection was closed.
+    /// The error of a write that failed, or could not be started, while the connection was open,
+    /// and so closed it; none otherwise. A read that waits then fails only because the
+    /// connection was closed.
     const boost::system::error_code &write_error() const noexcept { return write_error_; }
 
     const boost::asio::any_io_executor &get_executor() const noexcept { return strand_; }
@@ -57,6 +58,9 @@ private:
     void write_queued();
 
     void written(const boost::system::error_code &ec);
+
+    // Closes the connection for a write that failed with ec, and drops the queued messages.
+    void fail(const boost::system::error_code &ec);
 
     any_stream stream_;
     const boost::asio::any_io_executor strand_;

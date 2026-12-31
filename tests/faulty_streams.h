@@ -6,6 +6,7 @@
 #include <boost/system/error_code.hpp>
 
 #include <exception>
+#include <type_traits>
 #include <utility>
 
 // Streams that fail in the ways that a connection can fail. Each one is built on one end of a
@@ -47,15 +48,18 @@ private:
 
 // One end of a pipe whose writes, after the first few, throw when they are started:
 // std::bad_alloc, as any operation may when memory runs out, or another exception, as only a
-// stream of one's own would.
+// stream of one's own would. Such a write leaves its handler alone, unless takes_handler asks
+// for a stream that breaks that rule: it takes the handler and throws all the same.
 class throwing_writes {
 public:
     using executor_type = remote::pipe_stream::executor_type;
 
-    throwing_writes(remote::pipe_stream end, int good_writes, const std::exception_ptr &exception)
+    throwing_writes(remote::pipe_stream end, int good_writes, const std::exception_ptr &exception,
+                    bool takes_handler = false)
             : end_{std::move(end)}
             , good_writes_{good_writes}
-            , exception_{exception} {
+            , exception_{exception}
+            , takes_handler_{takes_handler} {
     }
 
     executor_type get_executor() const noexcept { return end_.get_executor(); }
@@ -68,6 +72,9 @@ public:
     template<typename ConstBufferSequence, typename Token>
     auto async_write_some(const ConstBufferSequence &buffers, Token &&token) {
         if (good_writes_ == 0) {
+            if (takes_handler_) {
+                [[maybe_unused]] const std::decay_t<Token> taken{std::forward<Token>(token)};
+            }
             std::rethrow_exception(exception_);
         }
         --good_writes_;
@@ -80,6 +87,7 @@ private:
     remote::pipe_stream end_;
     int good_writes_;
     std::exception_ptr exception_;
+    bool takes_handler_;
 };
 
 // One end of a pipe whose reads, after the first few, throw when they are started, as the writes
