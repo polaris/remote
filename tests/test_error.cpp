@@ -56,6 +56,8 @@ TEST_CASE("transient failures are retryable, wherever they come from", "[error]"
     CHECK(boost::system::error_code{error::message_too_large} != condition::retryable);
     // A cancelled call was cancelled on purpose.
     CHECK(boost::system::error_code{asio_error::operation_aborted} != condition::retryable);
+    // No longer reported, so it belongs to no condition.
+    CHECK(boost::system::error_code{error::msgid_in_use} != condition::retryable);
 }
 
 TEST_CASE("errors before the procedure ran are not executed", "[error]") {
@@ -72,4 +74,6 @@ TEST_CASE("errors before the procedure ran are not executed", "[error]") {
     CHECK(boost::system::error_code{error::timed_out} != condition::not_executed);
     CHECK(boost::system::error_code{error::too_many_refusals} != condition::not_executed);
     CHECK(boost::system::error_code{boost::asio::error::connection_reset} != condition::not_executed);
+    // No longer reported.
+    CHECK(boost::system::error_code{error::msgid_in_use} != condition::not_executed);
 }

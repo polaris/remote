@@ -93,8 +93,8 @@ public:
         namespace asio_error = boost::asio::error;
         switch (static_cast<condition>(value)) {
             case condition::retryable:
-                return is_one_of(code, {error::not_connected, error::timed_out, error::msgid_in_use,
-                                        error::overloaded, error::shutting_down, error::too_many_refusals,
+                return is_one_of(code, {error::not_connected, error::timed_out, error::overloaded,
+                                        error::shutting_down, error::too_many_refusals,
                                         asio_error::eof, asio_error::connection_reset,
                                         asio_error::connection_aborted, asio_error::connection_refused,
                                         asio_error::broken_pipe, asio_error::not_connected,
@@ -102,8 +102,8 @@ public:
                                         asio_error::host_unreachable, asio_error::network_down,
                                         asio_error::network_reset, asio_error::network_unreachable});
             case condition::not_executed:
-                return is_one_of(code, {error::not_connected, error::msgid_in_use, error::unknown_procedure,
-                                        error::invalid_arguments, error::overloaded, error::shutting_down});
+                return is_one_of(code, {error::not_connected, error::unknown_procedure, error::invalid_arguments,
+                                        error::overloaded, error::shutting_down});
         }
         return false;
     }
