@@ -442,6 +442,9 @@ CMake options:
 |---|---|---|
 | `REMOTE_BUILD_TESTS` | on if top-level | Build the Catch2 test suite |
 | `REMOTE_BUILD_EXAMPLES` | on if top-level | Build the examples |
+| `REMOTE_BUILD_BENCHMARKS` | off | Build the benchmark in `bench/`, see [Benchmark](#benchmark) |
+| `REMOTE_BUILD_FUZZERS` | off | Build the libFuzzer harnesses in `fuzz/`, see [Fuzzing](#fuzzing) |
+| `REMOTE_FUZZ_SECONDS` | 30 | How long each harness fuzzes when it runs as a test |
 | `REMOTE_SANITIZERS` | empty | For example `address,undefined` or `thread` |
 | `REMOTE_WARNINGS_AS_ERRORS` | off | Treat compiler warnings, and clang-tidy findings, as errors. Used by CI |
 | `REMOTE_CLANG_TIDY` | off | Run clang-tidy on every source file while building |
@@ -505,6 +508,19 @@ build/fuzz/fuzz/fuzz_receive -dict=fuzz/msgpack_rpc.dict build/fuzz/fuzz/corpus/
 ```
 
 A finding stops the harness, which writes the input to a file named `crash-…` or `oom-…`. Passing that file to the harness runs the input again; with `-minimize_crash=1`, the harness shrinks it.
+
+### Benchmark
+
+[`bench/bench_calls.cpp`](bench/bench_calls.cpp) measures the calls per second between a client and a server over loopback TCP, each on an `io_context` and a thread of its own. Its scenarios make one call at a time, 64 calls in flight, and 16 calls of 64 KiB in flight, and read streams with windows of 1, 16 and 256 items, where an item counts as a call. Build it in a release build:
+
+```sh
+conan install . --build=missing -s build_type=Release -s compiler.cppstd=20
+cmake --preset conan-release -DREMOTE_BUILD_BENCHMARKS=ON
+cmake --build --preset conan-release --target bench_calls
+build/Release/bench/bench_calls 5
+```
+
+Each scenario runs as often as the argument says, 5 times by default, on a connection of its own. The table shows the median and the range of the runs.
 
 ### Using remote in your project
 
