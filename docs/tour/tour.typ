@@ -11,7 +11,7 @@
   untertitel: "Geführte Tour durch den Code",
   autor: "Jan Deinhard",
   datum: "Dezember 2026",
-  stand: "Stand: Version 0.4.0",
+  stand: "Stand: nach Version 0.4.0",
 )
 
 // Stages are numbered in their titles, stations in theirs.
@@ -199,7 +199,7 @@ Geprüft wird das zur Übersetzungszeit, in den Tests selbst:
 
 #wo("include/remote/procedure.h", "class invocation {")
 
-#auszug("include/remote/procedure.h", "class invocation {", davor: 2, zeilen: 17)
+#auszug("include/remote/procedure.h", "class invocation {", davor: 2, zeilen: 18)
 #auszug("include/remote/procedure.h", "/// The arguments as a serialized msgpack array.", bis: "bool idempotent_ = false;", markiert: ("params() &&", "invocation with_timeout"))
 
 #achten(
@@ -268,13 +268,13 @@ Bevor die Tour dem Aufruf in `call_op` folgt, schaut sie sich an, wie Nachrichte
 
 #auszug("include/remote/detail/protocol.h", "// Messages follow the msgpack-rpc specification", bis: "// Other msgpack-rpc implementations ignore")
 #auszug("include/remote/detail/protocol.h", "// The msgpack::object and std::string_view members", bis: "using message = std::variant", markiert: ("std::string_view method;",))
-#auszug("include/remote/detail/protocol.h", "struct outgoing_message {", davor: 3, markiert: ("shared_payload = nullptr", "keep_alive = nullptr"))
+#auszug("include/remote/detail/protocol.h", "struct outgoing_message {", davor: 7, markiert: ("header{0}", "shared_payload = nullptr", "keep_alive = nullptr"))
 
 #achten(
   [msgpack-rpc kennt drei Nachrichten, alle als msgpack-Array mit einem Typ vorne. `remote` bildet sie auf drei Structs und einen `std::variant` ab.],
   [`remote` erweitert das Protokoll um Benachrichtigungen, deren Namen mit `remote.` beginnen: Abbruch, Kredit und Elemente von Streams. Andere Implementierungen halten sie für Aufrufe unbekannter Prozeduren und ignorieren sie.],
   [Die Felder einer gelesenen Nachricht sind *Sichten* in die Zone des `object_handle`, aus dem sie stammt. Sie gelten nur, solange dieses Handle lebt. Eine Kopie der Structs kopiert nur Zeiger und Längen.],
-  [Eine ausgehende Nachricht besteht aus Teilen: einem Kopf, der für diese Nachricht gepackt wird, und einer Nutzlast, die schon vorher serialisiert war. `shared_payload` teilen sich die Versuche eines Aufrufs, der erneut gesendet werden darf, und `keep_alive` hält etwas fest, bis die Nachricht geschrieben ist.],
+  [Eine ausgehende Nachricht besteht aus Teilen: einem Kopf, der für diese Nachricht gepackt wird, und einer Nutzlast, die schon vorher serialisiert war. `shared_payload` teilen sich die Versuche eines Aufrufs, der erneut gesendet werden darf, und `keep_alive` hält etwas fest, bis die Nachricht geschrieben ist. Ein ausgelassener Teil ist ein leerer Puffer, `sbuffer{0}`, der nichts anfordert. Ein `msgpack::sbuffer` mit seiner Voreinstellung reserviert 8 KiB; bis 0.4.0 belegte so jede Nachricht in der Queue mindestens 16 KiB (F35).],
 )
 
 #frage(6)[Was ginge schief, wenn die Sitzung das `object_handle` einer Anfrage zerstört, bevor ihr Handler fertig ist?]
@@ -286,12 +286,13 @@ Bevor die Tour dem Aufruf in `call_op` folgt, schaut sie sich an, wie Nachrichte
 #wo("src/protocol.cpp", "msgpack::sbuffer pack_request_header(")
 
 #auszug("include/remote/detail/protocol.h", "// Messages are assembled from parts", zeilen: 6)
-#auszug("src/protocol.cpp", "msgpack::sbuffer pack_request_header(", markiert: ("pack_array(4)",))
+#auszug("src/protocol.cpp", "msgpack::sbuffer pack_request_header(", markiert: ("header_overhead + method.size()", "pack_array(4)"))
 
 #achten(
   [`pack_array(4)` kündigt vier Elemente an, gepackt werden aber nur drei: Typ, msgid, Name. Das vierte, das Array der Parameter, liegt schon fertig im Puffer aus Station 2.],
   [msgpack-Werte begrenzen sich selbst. Deshalb darf ein serialisierter Wert einfach hinter einem Kopf stehen, im selben Puffer oder im nächsten Puffer eines sammelnden Schreibens (Gather-Write, Station 13). Es wird nichts erneut serialisiert und nichts kopiert.],
   [Die msgid ist ein `uint32_t`. msgpack wählt die kürzeste Kodierung, für kleine IDs also ein einziges Byte.],
+  [Der Puffer bekommt gleich seine Größe: `header_overhead`, 32 Bytes für Array-Kopf, Typ, msgid und den Kopf des Strings, plus den Namen. Mit der Voreinstellung hätte er 8 KiB reserviert, die die Nachricht bis zum Schreiben hält.],
   [Die Funktionen für ganze Nachrichten in einem Puffer, `pack_request` und `pack_result`, benutzen nur noch die Tests.],
 )
 
@@ -405,13 +406,14 @@ Eine Operation von `remote` hat drei Orte. Sie beginnt auf dem Thread, der sie a
 
 #auszug("src/connection.cpp", "void connection::send(", markiert: ("if (writing_.empty()) {",))
 #auszug("src/connection.cpp", "void connection::write_queued() {", markiert: ("writing_.swap(queue_);", "boost::asio::async_write(stream_", "bind_executor(strand_"))
-#auszug("src/connection.cpp", "void connection::written(", markiert: ("writing_.clear();",))
+#auszug("src/connection.cpp", "void connection::written(", markiert: ("writing_.clear();", "write_error_ = ec;"))
 
 #achten(
   [Auf einem Strom darf nur ein Schreibvorgang gleichzeitig laufen, sonst vermischen sich die Bytes zweier Nachrichten. Solange einer läuft, sammelt `send()` weitere Nachrichten in `queue_`.],
   [`write_queued` nimmt *alles*, was sich angesammelt hat, und schreibt es mit einem `async_write` über viele Puffer: Kopf, Nutzlast, geteilte Nutzlast, für jede Nachricht. Das ist ein sammelndes Schreiben (Gather-Write). Kopiert wird dabei nichts.],
   [Die Nachrichten bleiben in `writing_`, bis das Schreiben fertig ist. Sie besitzen die Bytes, auf die die Puffer zeigen, und ihre Anwesenheit zeigt `send()`, dass geschrieben wird. Erst `written` gibt sie frei und damit alles, was ihr `keep_alive` hält.],
   [Der Completion Handler ist an den Strand gebunden (`bind_executor`), denn der Strom kann einen anderen Executor haben, etwa eine Pipe. Er hält per `shared_from_this()` die Verbindung am Leben.],
+  [Scheitert ein Schreibvorgang, während die Verbindung offen ist, merkt sich `written` den Fehler in `write_error_` und schließt. Die Leseschleife meldet ihn dann den wartenden Aufrufen, statt des `operation_aborted`, mit dem ihr Lesen nur deshalb endete (Station 18).],
 )
 
 #frage(13)[Was bringt das sammelnde Schreiben bei vielen gleichzeitigen Aufrufen, und warum ändert es bei Aufrufen, die einer nach dem anderen kommen, nichts?]
@@ -428,12 +430,12 @@ Die Anfrage ist unterwegs. Die dritte Etappe zeigt, wie die Gegenseite sie liest
 
 #wo("src/server.cpp", "static boost::asio::awaitable<void> accept(")
 
-#auszug("src/server.cpp", "static boost::asio::awaitable<void> accept(", markiert: ("no_delay{true}", "add_session(any_stream{std::move(socket)})"))
+#auszug("src/server.cpp", "static boost::asio::awaitable<void> accept(", markiert: ("disable_nagle(socket);", "add_session(any_stream{std::move(socket)})"))
 #auszug("src/server.cpp", "bool add_session(any_stream stream) {", davor: 2, markiert: ("make_strand(executor_)", "if (stopped_)", "session::run(s)"))
 
 #achten(
   [Jede Verbindung bekommt *ihren eigenen Strand* und eine Sitzung. Alles, was zu ihr gehört, läuft darauf: Lesen, Schreiben, Handler. Verschiedene Verbindungen laufen parallel. Ein schon verbundener Strom aus `server::serve(stream)` kommt über dieselbe Funktion an.],
-  [`TCP_NODELAY` setzt jetzt `accept`, auf dem Client `disable_nagle` (#ort("src/client.cpp", "void disable_nagle(")), nicht mehr die Verbindung. Die kennt nur noch einen Bytestrom, der kein TCP sein muss (Station 39).],
+  [`TCP_NODELAY` setzen `accept` und auf dem Client `open`, beide mit `disable_nagle` (#ort("include/remote/detail/tcp.h", "inline void disable_nagle(")), nicht mehr die Verbindung. Die kennt nur noch einen Bytestrom, der kein TCP sein muss (Station 39).],
   [Schlägt `accept` fehl, meist weil die Dateideskriptoren ausgehen, wartet die Schleife 100 ms, statt im Kreis zu laufen.],
   [Der Mutex schützt `sessions_` und `stopped_`. Die Prüfung von `stopped_` unter dem Mutex schließt das Rennen mit `stop()`. Der Completion Handler von `run` hält die Sitzung, damit keine andere Sitzung ihre Adresse bekommt, den Schlüssel in `sessions_`, bevor der Eintrag gelöscht ist.],
 )
@@ -509,13 +511,14 @@ Ein Bytestrom liefert Bytes, keine Nachrichten. `receive()` macht daraus Nachric
 #wo("src/session.cpp", "boost::asio::awaitable<boost::system::error_code> session::run(")
 
 #auszug("include/remote/detail/session.h", "/// One connection, seen the same way from both of its ends", zeilen: 7)
-#auszug("src/session.cpp", "boost::asio::awaitable<boost::system::error_code> session::run(", markiert: ("must_pause_reading()", "self->dispatch(co_await self->conn_->receive());", "fail_pending_calls(reason)", "cancel_incoming_calls()"))
+#auszug("src/session.cpp", "boost::asio::awaitable<boost::system::error_code> session::run(", markiert: ("must_pause_reading()", "self->dispatch(co_await self->conn_->receive());", "error_code_for(std::current_exception())", "reason = self->conn_->write_error();", "fail_pending_calls(reason)", "cancel_incoming_calls()"))
 
 #achten(
   [Eine Sitzung ist eine Verbindung, von einem Ende aus gesehen. Client und Server benutzen dieselbe Klasse und unterscheiden sich nur darin, wie sie Sitzungen anlegen. Deshalb kann jede Seite aufrufen und aufgerufen werden.],
   [`run` ist eine statische Coroutine mit `self` als `shared_ptr` per Wert. Sie hält die Sitzung am Leben, solange sie liest.],
   [Vor jedem Lesen fragt die Schleife, ob sie pausieren muss (Gegendruck, Station 29). Dann wartet sie auf `read_gate_`, einen Timer als Signal.],
   [Endet die Verbindung, aus welchem Grund auch immer, schließt `run` sie, lässt die eigenen wartenden Aufrufe mit dem Grund scheitern und bricht die Handler der Gegenseite ab. Den Grund gibt `run` dem Besitzer zurück: Der Server trägt die Sitzung aus, der Client entscheidet über das Wiederverbinden (Station 31).],
+  [Den Grund bestimmt zuerst die Ausnahme: Eine `system_error` bringt ihren Code mit, jede andere übersetzt `error_code_for`, Speichermangel etwa in `not_enough_memory`. Dann zählt ein gescheiterter Schreibvorgang: Sein Fehler aus `write_error()` ersetzt das `operation_aborted` des Lesens. Eine Ausnahme beim Starten eines Lesevorgangs erreicht das `catch` allerdings nicht, denn Asio startet ihn außerhalb des Rumpfs der Coroutine (F42).],
 )
 
 #frage(18)[Warum bricht `run` am Ende die laufenden Handler ab, statt sie zu Ende laufen zu lassen?]
@@ -740,20 +743,21 @@ Auf der Gegenseite:
 
 #wo("src/session.cpp", "bool session::must_pause_reading() const noexcept {")
 
-#auszug("include/remote/options.h", "/// The number of calls from the other side that one connection handles at a time", zeilen: 11)
+#auszug("include/remote/options.h", "/// The number of calls from the other side that one connection handles at a time", bis: "std::size_t max_queued_refusals = 65536;")
 #auszug("src/session.cpp", "bool session::must_pause_reading() const noexcept {", zeilen: 9, markiert: ("waiting_calls_ == 0 && credit_waiters_ == 0",))
-#auszug("src/session.cpp", "void session::refuse(", zeilen: 13, markiert: ("error::overloaded", "wake_reader();"))
+#auszug("src/session.cpp", "void session::refuse(", zeilen: 21, markiert: ("refusal_token_.use_count() - 1", "error::too_many_refusals", "error::overloaded", "wake_reader();"))
 
 #achten(
   [Eine Verbindung bearbeitet höchstens `max_in_flight` Aufrufe der Gegenseite, voreingestellt 1024. Am Limit hört `run` auf zu lesen. Was die Gegenseite dann schickt, bleibt im Puffer des Transports, und TCP bremst sie.],
   [Ausnahme: Wartet diese Seite selbst auf Antworten oder auf Kredit für einen Stream, liest sie weiter, denn nur der Leser kann beides liefern. Neue Aufrufe der Gegenseite lehnt sie dann mit `overloaded` ab, Benachrichtigungen verwirft sie.],
+  [Auch Ablehnungen kosten Speicher. Jede trägt bis zu ihrem Schreiben eine Kopie von `refusal_token_` in `keep_alive`, sodass `use_count() - 1` die ungeschriebenen zählt. Stehen schon `max_queued_refusals` in der Queue, wirft `refuse` `too_many_refusals`, und die Verbindung endet. Eine Gegenseite, die Anfragen schickt, aber nichts liest, kann diese Seite so nicht zum Puffern ohne Grenze bringen (F34).],
   [`end_in_flight` gibt einen Platz frei und weckt den Leser. Läuft die Sitzung aus und war das der letzte Aufruf, weckt es auch `watch_drain` (Station 33).],
   [`overloaded` gehört zu den Bedingungen `retryable` und `not_executed`: Der Aufrufer darf es erneut versuchen, auch wenn die Prozedur nicht idempotent ist.],
 )
 
 #frage(29)[Warum darf die Sitzung nicht einfach aufhören zu lesen, solange sie selbst auf Antworten wartet?]
 
-#handbuch[Kapitel 6 „Die Sitzung“: „Gegendruck“. Kapitel 9 „Kontext und Peer: Aufrufe in beide Richtungen“. Kapitel 16 „Entscheidungen und Funde“: E38, E39, E40, F15, F34. Kapitel 17 „Grenzen und Ausblick“: „Ablehnungen ohne Grenze“.]
+#handbuch[Kapitel 6 „Die Sitzung“: „Gegendruck“, „Ablehnungen mit Budget“. Kapitel 9 „Kontext und Peer: Aufrufe in beide Richtungen“. Kapitel 16 „Entscheidungen und Funde“: E38, E39, E40, E61, F15, F34. Kapitel 17 „Grenzen und Ausblick“: „Kredit ohne Grenze“.]
 
 == Station 30: Wiederholen
 
@@ -1084,7 +1088,7 @@ Wer die Tour durch hat, sollte die folgenden Aufgaben ohne Blick in den Code lö
 
 #antwort(23)[`it->second(…)` ruft das Lambda aus `make_handler`: Es wandelt die Argumente um, eifrig und mit möglichem `invalid_arguments`, und erzeugt das `awaitable` von `invoke`. Ein `awaitable` ist aber lazy: Der Rumpf von `invoke` und damit der Handler läuft erst bei `co_await`. Ausnahmen des Handlers kommen deshalb aus dem `co_await`, Argumentfehler schon aus der Zeile davor. Beide landen im selben `try`.]
 
-#antwort(24)[Über die Leitung gehen `unknown_procedure` (4), `invalid_arguments` (5), `procedure_failed` (6), `overloaded` (10) und `shutting_down` (11). Nur lokal entstehen `not_connected`, `protocol_error`, `message_too_large`, `invalid_result` und `timed_out`. `msgid_in_use` (9) meldet `remote` gar nicht mehr, seit Aufrufe belegte IDs überspringen.]
+#antwort(24)[Über die Leitung gehen `unknown_procedure` (4), `invalid_arguments` (5), `procedure_failed` (6), `overloaded` (10) und `shutting_down` (11). Nur lokal entstehen `not_connected`, `protocol_error`, `message_too_large`, `invalid_result`, `timed_out` und `too_many_refusals`. `msgid_in_use` (9) meldet `remote` gar nicht mehr, seit Aufrufe belegte IDs überspringen.]
 
 #antwort(25)[Weil seine Antwort noch kommen kann. Solange der Eintrag steht, ist die msgid belegt, und `allocate_msgid` vergibt sie nicht neu. Löschte man ihn, könnte ein neuer Aufruf die ID bekommen und die späte Antwort des alten für seine eigene halten. Dazu kommt: Den Eintrag nur auf `nullptr` zu setzen, braucht keine Allokation und kann nicht scheitern, `end_call` bleibt also `noexcept`. Erst die Antwort oder das Ende der Verbindung löscht ihn.]
 
@@ -1094,7 +1098,7 @@ Wer die Tour durch hat, sollte die folgenden Aufgaben ohne Blick in den Code lö
 
 #antwort(28)[Weil der Aufrufer die msgid reserviert hält, bis eine Antwort kommt (Station 25). Ohne Antwort bliebe sie für immer belegt. Außerdem weiß keine Seite, ob der Abbruch ankam, bevor der Handler fertig war: Die Antwort ist das eine Ereignis, das den Aufruf auf beiden Seiten abschließt. Der Kommentar in `serve_request` sagt es so: „Even a cancelled request is answered“.]
 
-#antwort(29)[Weil sonst Rückrufe verklemmen. Ruft ein Handler am Limit die Gegenseite zurück, wartet er auf eine Antwort, die nur der Leser liefern kann. Hörte der Leser auf, gäbe der Handler seinen Platz nie frei, und der Leser liefe nie wieder an. Darum liest die Sitzung weiter und lehnt ab, was keinen Platz findet. Ablehnen statt Zurückhalten hält den Speicher begrenzt („calls beyond max\_in\_flight are refused while the connection waits for a response“).]
+#antwort(29)[Weil sonst Rückrufe verklemmen. Ruft ein Handler am Limit die Gegenseite zurück, wartet er auf eine Antwort, die nur der Leser liefern kann. Hörte der Leser auf, gäbe der Handler seinen Platz nie frei, und der Leser liefe nie wieder an. Darum liest die Sitzung weiter und lehnt ab, was keinen Platz findet. Ablehnen statt Zurückhalten hält den Speicher begrenzt („calls beyond max\_in\_flight are refused while the connection waits for a response“), und weil auch Ablehnungen Speicher kosten, endet die Verbindung, bevor mehr als `max_queued_refusals` ungeschrieben warten („a peer that does not read its refusals is disconnected“).]
 
 #antwort(30)[`timed_out` sagt nur, dass die Antwort nicht rechtzeitig kam. Die Gegenseite kann den Aufruf ausgeführt haben, und ein zweiter Lauf wirkte dann doppelt. `overloaded` heißt dagegen, dass die Gegenseite den Aufruf abgelehnt hat, bevor er lief: Der Fehler gehört zu `not_executed`, und erneutes Senden ist für jede Prozedur sicher. Der Test „calls that are not idempotent are not sent again after a timeout“ prüft den ersten Fall, „calls that the other side did not run are sent again, even if not idempotent“ den zweiten, mit `not_connected`, das wie `overloaded` zu `not_executed` gehört.]
 
