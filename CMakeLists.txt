@@ -12,6 +12,13 @@ option(REMOTE_BUILD_BENCHMARKS "Build the benchmarks" OFF)
 set(REMOTE_SANITIZERS "" CACHE STRING "Sanitizers to build with, for example address,undefined or thread")
 option(REMOTE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
 option(REMOTE_CLANG_TIDY "Run clang-tidy on this project's sources while building" OFF)
+option(REMOTE_BUILD_FUZZERS "Build the libFuzzer harnesses in fuzz/, which need Clang with libFuzzer" OFF)
+set(REMOTE_FUZZ_SECONDS 30 CACHE STRING "How long each fuzzer runs as a test")
+
+# A fuzzer without sanitizers finds only the bugs that crash.
+if(REMOTE_BUILD_FUZZERS AND NOT REMOTE_SANITIZERS)
+    set(REMOTE_SANITIZERS address,undefined)
+endif()
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -45,6 +52,23 @@ if(REMOTE_SANITIZERS)
     # Asio keeps small blocks that are freed in a cache of the thread, for reuse. A sanitizer
     # would not see them freed, so it could not report their use after free.
     target_compile_definitions(remote_project_options INTERFACE BOOST_ASIO_DISABLE_SMALL_BLOCK_RECYCLING)
+endif()
+if(REMOTE_BUILD_FUZZERS)
+    include(CheckCXXSourceCompiles)
+    set(CMAKE_REQUIRED_LINK_OPTIONS -fsanitize=fuzzer)
+    check_cxx_source_compiles([[
+        #include <cstddef>
+        #include <cstdint>
+        extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t *, std::size_t) { return 0; }
+    ]] REMOTE_HAVE_LIBFUZZER)
+    unset(CMAKE_REQUIRED_LINK_OPTIONS)
+    if(NOT REMOTE_HAVE_LIBFUZZER)
+        message(FATAL_ERROR "REMOTE_BUILD_FUZZERS needs a compiler with libFuzzer, such as Clang from LLVM. "
+                            "Apple Clang has none.")
+    endif()
+    # The coverage that guides libFuzzer, for the library as well as the harnesses. Only the
+    # harnesses link libFuzzer itself; see fuzz/CMakeLists.txt.
+    target_compile_options(remote_project_options INTERFACE -fsanitize=fuzzer-no-link)
 endif()
 
 # Set before any target is created, so that it applies to the library, tests and examples.
@@ -93,6 +117,11 @@ endif()
 
 if(REMOTE_BUILD_BENCHMARKS)
     add_subdirectory(bench)
+endif()
+
+if(REMOTE_BUILD_FUZZERS)
+    enable_testing()
+    add_subdirectory(fuzz)
 endif()
 
 install(TARGETS remote EXPORT remoteTargets)

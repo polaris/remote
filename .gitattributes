@@ -1,0 +1,2 @@
+# Seeds of the fuzzers: msgpack, not text.
+fuzz/corpus/** binary

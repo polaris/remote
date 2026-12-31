@@ -30,7 +30,7 @@ int sum = co_await client.async_call(add(1, 2));
 - **Introspection.** Every client and server serves `remote::procedures`, which lists the procedures that it serves.
 - **Any byte stream.** TCP out of the box; Unix domain sockets, TLS streams and in-memory pipes through `server::serve` and `client::attach`.
 - **Interoperable.** The wire format is plain msgpack-rpc, so implementations in other languages can talk to it.
-- **Robust against bad input.** A malformed or oversized message closes only the offending connection.
+- **Robust against bad input.** A malformed or oversized message closes only the offending connection. Fuzzers feed random bytes to the code that reads messages.
 - **Backpressure.** A connection handles a bounded number of calls from the other side at a time, and stops reading at the limit.
 - **Retries and reconnecting.** A client can send a failed call again, if the other side did not run it or the procedure is marked idempotent, and connect again when its connection fails.
 - **Graceful stop.** `server::async_stop` lets the calls in flight finish, and refuses new ones until the connections are closed.
@@ -478,6 +478,33 @@ cd build/tsan && TSAN_OPTIONS=halt_on_error=1 ctest --output-on-failure
 Sanitizer builds define `BOOST_ASIO_DISABLE_SMALL_BLOCK_RECYCLING`. Asio otherwise keeps small blocks that are freed in a cache of the thread, for reuse, and AddressSanitizer would not see them freed.
 
 CI builds and tests with GCC and Clang on Linux, with Apple Clang on macOS and with MSVC on Windows. It also runs the tests under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer, and runs clang-tidy with findings treated as errors.
+
+### Fuzzing
+
+Two [libFuzzer](https://llvm.org/docs/LibFuzzer.html) harnesses in [`fuzz/`](fuzz) feed random bytes to the code that reads what the other side sends:
+
+- `fuzz_parse_message` unpacks the bytes as one msgpack value and parses it as a message: with `parse_message`, the parsers of the params of the extensions, and the conversion of error objects.
+- `fuzz_receive` writes the bytes through an in-memory pipe to a connection, whose `receive` reads them as messages within its limits. The first two bytes choose how many bytes a read gets at most and which limits apply.
+
+Both run under AddressSanitizer and UndefinedBehaviorSanitizer. An exception that the code does not promise to throw is a finding as well, and so is an allocation beyond the malloc limit of libFuzzer. With the element limits taken out, `fuzz_receive` finds the bug that 0.3.0 fixed within a second: a message of a few bytes that made the unpacker reserve gigabytes.
+
+The harnesses need Clang with libFuzzer. On Linux, the Clang of the distribution has it: configure with `-DCMAKE_CXX_COMPILER=clang++ -DREMOTE_BUILD_FUZZERS=ON`. Apple Clang has none, but the Clang of LLVM from Homebrew does. With its libc++, msgpack-cxx 7.0.0 needs `-include type_traits`, since it uses `std::remove_volatile` without including `<type_traits>`:
+
+```sh
+cmake -S . -B build/fuzz -DCMAKE_TOOLCHAIN_FILE=build/Debug/generators/conan_toolchain.cmake \
+      -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_COMPILER="$(brew --prefix llvm)/bin/clang++" \
+      -DCMAKE_CXX_FLAGS="-include type_traits" -DREMOTE_BUILD_FUZZERS=ON
+cmake --build build/fuzz
+cd build/fuzz && ctest -R fuzz --output-on-failure
+```
+
+`REMOTE_BUILD_FUZZERS` builds with `address,undefined`, unless `REMOTE_SANITIZERS` names other sanitizers. As tests, the harnesses fuzz for `REMOTE_FUZZ_SECONDS` each, 30 by default, starting from the seeds in `fuzz/corpus`, which `fuzz/seeds.py` writes. To fuzz for longer, run a harness yourself, with a directory for the inputs it finds first and the seeds second:
+
+```sh
+build/fuzz/fuzz/fuzz_receive -dict=fuzz/msgpack_rpc.dict build/fuzz/fuzz/corpus/receive fuzz/corpus/receive
+```
+
+A finding stops the harness, which writes the input to a file named `crash-…` or `oom-…`. Passing that file to the harness runs the input again; with `-minimize_crash=1`, the harness shrinks it.
 
 ### Using remote in your project
 
