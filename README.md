@@ -477,7 +477,7 @@ cd build/tsan && TSAN_OPTIONS=halt_on_error=1 ctest --output-on-failure
 
 Sanitizer builds define `BOOST_ASIO_DISABLE_SMALL_BLOCK_RECYCLING`. Asio otherwise keeps small blocks that are freed in a cache of the thread, for reuse, and AddressSanitizer would not see them freed.
 
-CI builds and tests with GCC and Clang on Linux, with Apple Clang on macOS and with MSVC on Windows. It also runs the tests under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer, and runs clang-tidy with findings treated as errors.
+CI builds and tests with GCC and Clang on Linux, with Apple Clang on macOS and with MSVC on Windows. It also runs the tests under AddressSanitizer, UndefinedBehaviorSanitizer and ThreadSanitizer, runs clang-tidy with findings treated as errors, and runs each fuzzer for a minute.
 
 ### Fuzzing
 
