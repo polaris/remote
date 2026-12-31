@@ -1,6 +1,7 @@
 #include <remote/server.h>
 
 #include <remote/detail/session.h>
+#include <remote/detail/tcp.h>
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/cancellation_state.hpp>
@@ -161,11 +162,7 @@ private:
                 co_await backoff.async_wait(boost::asio::as_tuple(boost::asio::deferred));
                 continue;
             }
-            // Requests and responses are small and latency-bound; do not let Nagle's algorithm
-            // hold them back. Failure is not fatal: it happens when the peer has already
-            // disconnected, which the first read reports.
-            boost::system::error_code ignored;
-            socket.set_option(boost::asio::ip::tcp::no_delay{true}, ignored);
+            disable_nagle(socket);
             if (!self->add_session(any_stream{std::move(socket)})) {
                 break;
             }

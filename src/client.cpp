@@ -1,6 +1,7 @@
 #include <remote/client.h>
 
 #include <remote/detail/session.h>
+#include <remote/detail/tcp.h>
 
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/bind_cancellation_slot.hpp>
@@ -21,18 +22,6 @@
 namespace remote {
 
 namespace detail {
-
-namespace {
-
-// Requests and responses are small and latency-bound; do not let Nagle's algorithm hold them
-// back. Failure is not fatal: it happens when the peer has already disconnected, which the
-// first read reports.
-void disable_nagle(boost::asio::ip::tcp::socket &socket) {
-    boost::system::error_code ignored;
-    socket.set_option(boost::asio::ip::tcp::no_delay{true}, ignored);
-}
-
-}   // namespace
 
 client_impl::client_impl(const boost::asio::any_io_executor &executor, const options &opts)
         : executor_{executor}
