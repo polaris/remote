@@ -13,6 +13,8 @@
   api: rgb("#6b46c1"),        // procedure, invocation: the typed API
   client: rgb("#2b6cb0"),     // client, client_impl
   server: rgb("#2f855a"),     // server, server_impl
+  sitzung: rgb("#2c7a7b"),    // session, peer, context: one connection seen from one end
+  stream: rgb("#b83280"),     // stream, generator, credit
   transport: rgb("#c05621"),  // connection, sockets, bytes
   protokoll: rgb("#975a16"),  // msgpack-rpc messages
   fehler: rgb("#c53030"),     // errors
@@ -163,6 +165,14 @@
       block(above: 0.8em, text(size: 9pt, fill: luma(80))[Antworten in #ref(ziel).])
     }
   }
+}
+
+// An answer in the chapter with the answers: the question in bold, kept on the page together
+// with the start of its answer.
+#let fa(nr, frage, antwort) = {
+  block(above: 1.3em, below: 0.55em, sticky: true,
+    text(weight: "bold")[#numbering("1.", nr) #frage])
+  antwort
 }
 
 // Small label inside diagrams.

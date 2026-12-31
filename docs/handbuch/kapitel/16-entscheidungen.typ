@@ -1,0 +1,142 @@
+#import "../../vorlage.typ": *
+
+// The tables are longer than a page: let them break.
+#show figure.where(kind: table): set block(breakable: true)
+
+= Entscheidungen und Funde <kap-entscheidungen>
+
+Dieses Kapitel sammelt zum Nachschlagen, was die übrigen Kapitel ausführlich erklären: die Entscheidungen, die `remote` prägen, und die Funde aus Reviews, Tests und Werkzeugen, die zu Änderungen geführt haben. Jede Entscheidung nennt die Kapitel oder Abschnitte, in denen sie steht.
+
+Die Nummern sind stabil, damit Verweise aus älteren Notizen gültig bleiben. E1 bis E26 und F1 bis F17 stammen aus 0.3.0; wo 0.4.0 eine Lösung geändert hat, steht die neue Lösung in der Zeile und die alte in Klammern. Was mit 0.4.0 hinzukam, hat die Nummern ab E27 und ab F18.
+
+== Entscheidungen
+
+#figure(
+  table(
+    columns: (auto, 1fr, 1.2fr, auto),
+    table.header[Nr.][Entscheidung][Wichtigster Grund][Kap.],
+    table.cell(colspan: 4, text(weight: "bold")[API]),
+    [E1], [Prozeduren als `procedure<"name", R(Args...)>`-Objekte in einem gemeinsamen Header, keine IDL.], [Beide Seiten prüft der Compiler gegen dieselbe Signatur; kein Generator im Build.], [#ref(<kap-ueberblick>, supplement: none), #ref(<kap-techniken>, supplement: none)],
+    [E2], [Der Name ist Template-Argument, gehalten in einem `fixed_string` (bis 0.3.0: `consteval`-Konstruktor).], [Der Name ist Teil des Typs und kann nicht hängen; doppelte Namen in einem `service` übersetzen nicht.], [#ref(<kap-techniken>, supplement: none)],
+    [E3], [Argumente beim Binden serialisieren.], [Temporäre Argumente müssen nicht überleben; der Rest kennt keine Typen.], [#ref(<kap-protokoll-packen>, supplement: none)],
+    [E4], [Operationen mit Completion Token: Aufrufe und Streams über `async_compose`, Verbinden und Stoppen über `co_spawn` (bis 0.3.0: alles über `co_spawn`).], [Eine API für `co_await`, Future und Callback; Executor, Allocator und Abbruch des Handlers werden beachtet.], [#ref(<kap-grundlagen-tokens>, supplement: none), #ref(<kap-client-op>, supplement: none)],
+    [E5], [Fehler als `exception_ptr` mit `system_error`.], [Code und Meldung der Gegenseite bleiben zusammen.], [#ref(<kap-fehler>, supplement: none)],
+    [E6], [`client` und `server` als nicht kopierbare, nicht verschiebbare Griffe mit `shared_ptr` auf die Implementierung.], [Coroutinen überleben den Griff; kein Zustand „verschoben“.], [#ref(<kap-architektur-pimpl>, supplement: none), #ref(<kap-lebensdauer>, supplement: none)],
+    [E27], [Concepts prüfen Typen, Aufrufe und Handler; verengende Argumente übersetzen nicht.], [Fehler zur Übersetzungszeit statt `invalid_arguments` zur Laufzeit.], [#ref(<kap-techniken>, supplement: none)],
+    [E28], [Bedingungen an `add_procedure`, `static_assert` in der Klasse `procedure`.], [Bedingungen lassen sich in Tests per Concept prüfen; in der Klasse gibt `static_assert` die klarere Meldung.], [#ref(<kap-techniken>, supplement: none), #ref(<kap-werkzeuge-tests>, supplement: none)],
+    [E29], [Wiederholbarkeit als Eigenschaft im Typ: `remote::idempotent`.], [Nur wer die Prozedur deklariert, weiß, ob sie zweimal laufen darf; kostet nichts zur Laufzeit.], [#ref(<kap-client-wiederholen>, supplement: none)],
+    [E30], [Der Kontext ist ein optionaler erster Parameter, zur Übersetzungszeit erkannt.], [Handler ohne Kontext zahlen nichts; der Kontext lebt im Frame der Coroutine, die den Aufruf bedient.], [#ref(<kap-peer-kontext>, supplement: none)],
+    [E31], [Namen mit dem Präfix „remote.“ sind reserviert, geprüft als Bedingung.], [Die Bibliothek braucht sie für ihre Erweiterungen; eine Prozedur `remote.cancel` wäre als Benachrichtigung nie erreichbar (F33).], [#ref(<kap-protokoll-erweiterungen>, supplement: none), #ref(<kap-techniken>, supplement: none)],
+    [E32], [`invocation` ist kopierbar; Aufrufe nehmen sie als Wert.], [Ein temporäres Objekt gibt seine Bytes ohne Kopie weiter; die Versuche eines Aufrufs teilen sich die Argumente.], [#ref(<kap-verbindung-senden>, supplement: none), #ref(<kap-client-wiederholen>, supplement: none)],
+    [E60], [Fehlerbedingungen `retryable` und `not_executed`, über Kategorien hinweg.], [Wer erneut senden will, muss nicht jeden Code von Asio und vom Betriebssystem kennen.], [#ref(<kap-fehler-bedingungen>, supplement: none)],
+    table.cell(colspan: 4, text(weight: "bold")[Protokoll]),
+    [E7], [Reines msgpack-rpc, Fehlerobjekt `[code, message]`, großzügig beim Lesen.], [Offen für andere Sprachen; Code prüfbar, Meldung lesbar.], [#ref(<kap-protokoll>, supplement: none)],
+    [E8], [Methodenname als `string_view`, heterogene Suche.], [Keine Speicheranforderung je Anfrage.], [#ref(<kap-protokoll>, supplement: none), #ref(<kap-techniken>, supplement: none)],
+    [E33], [Erweiterungen als Benachrichtigungen `remote.cancel`, `remote.credit` und `remote.item`.], [Das Format bleibt reines msgpack-rpc; andere Implementierungen ignorieren sie als unbekannte Benachrichtigungen.], [#ref(<kap-protokoll-erweiterungen>, supplement: none)],
+    [E34], [Introspektion als gewöhnliche Prozedur `remote.procedures`.], [Die Sitzung braucht keinen Sonderfall; jede Seite kann gefragt werden, auch der Client über seinen Peer.], [#ref(<kap-server-introspektion>, supplement: none)],
+    table.cell(colspan: 4, text(weight: "bold")[Transport]),
+    [E9], [`TCP_NODELAY`, gesetzt beim Verbinden und Annehmen.], [Nagle plus verzögerte ACKs kosten Latenz bei kleinen Nachrichten; andere Ströme kennen die Option nicht.], [#ref(<kap-verbindung>, supplement: none)],
+    [E10], [Erst zerlegen, dann lesen; Größe selbst zählen, auch gepufferte Nutzlast.], [Mehrere Nachrichten je Lesevorgang; msgpack kennt keine Nachrichtengröße.], [#ref(<kap-verbindung-receive>, supplement: none)],
+    [E11], [Grenzen für Elemente und Tiefe über `unpack_limit`.], [msgpack fordert beim Lesen des Kopfes an; wenige Bytes konnten Gigabytes anfordern (F1).], [#ref(<kap-verbindung-grenzen>, supplement: none)],
+    [E12], [Nur Werte ab 64 KiB verweisen in den Lesepuffer.], [Kleine Werte halten keine ganzen Puffer fest.], [#ref(<kap-verbindung-referenzen>, supplement: none)],
+    [E13], [Höchstens ein Schreibvorgang; was sich währenddessen ansammelt, geht gesammelt hinaus (Gather-Write), Kopf und Nutzlast ohne Kopie (bis 0.3.0: eine Nachricht je Vorgang).], [Gleichzeitige Schreibvorgänge würden Nachrichten verschränken; mit 64 Aufrufen in Bearbeitung 5,6-facher Durchsatz.], [#ref(<kap-verbindung-senden>, supplement: none)],
+    [E35], [Ströme typgelöscht als `any_stream`, TCP direkt gehalten.], [Der Code der Verbindung bleibt in der Bibliothek; TCP zahlt nichts, andere Ströme etwa 5 %.], [#ref(<kap-verbindung-strom>, supplement: none), #ref(<kap-techniken>, supplement: none)],
+    [E36], [In-Memory-Pipe, deren wartende Operationen ein Dienst des Ausführungskontexts verwaltet.], [Tests und Fuzzer ohne Netz; wartende Operationen sterben mit dem Kontext wie bei Asio (F20).], [#ref(<kap-verbindung-pipe>, supplement: none)],
+    table.cell(colspan: 4, text(weight: "bold")[Sitzung]),
+    [E37], [Eine Klasse `session` bedient beide Enden einer Verbindung.], [Client und Server rufen mit demselben Code auf und bedienen mit demselben Code; Rückrufe über Peers ohne Sonderweg.], [#ref(<kap-sitzung>, supplement: none)],
+    [E16], [Nachrichten-IDs auf dem Strand der Sitzung vergeben (bis 0.3.0: atomar auf dem Thread des Aufrufers).], [Nur dort ist bekannt, welche IDs belegt sind.], [#ref(<kap-sitzung-ausgehend>, supplement: none)],
+    [E17], [Belegte IDs überspringen; die ID eines abgebrochenen Aufrufs bleibt bis zu seiner späten Antwort reserviert (bis 0.3.0: Fehler `msgid_in_use`).], [Kein Aufruf scheitert an einer belegten ID, und keine späte Antwort erreicht einen späteren Aufruf (F18).], [#ref(<kap-sitzung-ausgehend>, supplement: none)],
+    [E22], [Eine Coroutine je eingehendem Aufruf.], [Kein Head-of-Line-Blocking; Antworten in beliebiger Reihenfolge.], [#ref(<kap-sitzung-eingehend>, supplement: none)],
+    [E38], [Höchstens `max_in_flight` eingehende Aufrufe; an der Grenze hört die Leseschleife auf zu lesen.], [Ein Peer, der Aufrufe flutet oder seine Antworten nicht liest, zwingt diese Seite nicht zum Puffern (F15).], [#ref(<kap-sitzung-gegendruck>, supplement: none)],
+    [E39], [Wartet die Seite auf eigene Antworten oder auf Kredit für einen Stream, den sie bedient, liest sie an der Grenze weiter und lehnt Anfragen mit `overloaded` ab.], [Nur die Leseschleife stellt Antworten und Kredit zu; zwei Seiten, die einander zurückrufen, würden sich sonst blockieren. Die Ablehnungen sind bisher unbegrenzt (F34).], [#ref(<kap-sitzung-gegendruck>, supplement: none)],
+    [E40], [Der Platz eines Aufrufs ist ein Token, das die Antwort trägt.], [Der Speicher der Anfrage wird frei, sobald der Handler fertig ist, nicht erst nach dem Schreiben.], [#ref(<kap-sitzung-gegendruck>, supplement: none)],
+    [E41], [Abbruch über die Leitung mit `remote.cancel`; drüben bricht ein `cancellation_signal` den Handler ab.], [Ein abgebrochener Aufruf belegt auf der Gegenseite nichts mehr.], [#ref(<kap-sitzung-abbruch>, supplement: none)],
+    [E42], [Peers verweisen mit `weak_ptr` auf ihre Sitzung.], [Ein gehaltener Peer hält die Verbindung nicht am Leben; keine Zyklen aus `shared_ptr`.], [#ref(<kap-peer-lebensdauer>, supplement: none)],
+    [E43], [Auslaufen nutzt die Teile des Gegendrucks: alle Aufrufe abweisen, auf den letzten Platz warten, nach dem Schreiben schließen.], [Kein zweiter Mechanismus; die Ablehnungen erreichen den Peer noch.], [#ref(<kap-sitzung-auslaufen>, supplement: none)],
+    table.cell(colspan: 4, text(weight: "bold")[Client und Aufrufe]),
+    [E14], [Ein Timer als Signal für jeden wartenden Aufruf.], [Frist, Aufwecken und Abbruch an einem Wartepunkt.], [#ref(<kap-client-timer>, supplement: none)],
+    [E15], [`pending_call` im Zustand des Aufrufs, den der Allocator seines Handlers anlegt; roher Zeiger in der Tabelle der Sitzung, Austragen auf jedem Weg (bis 0.3.0: im Frame der Coroutine des Aufrufs).], [Keine eigene Speicheranforderung je Eintrag; der Aufrufer bestimmt den Speicher, ohne eigenen Allocator verwendet Asio die Blöcke wieder.], [#ref(<kap-client-strandop>, supplement: none), #ref(<kap-sitzung-ausgehend>, supplement: none)],
+    [E18], [Fristen lokal und je Versuch; `with_timeout` ersetzt `call_timeout`, null schaltet ab.], [Einfaches Modell; `remote.cancel` sagt der Gegenseite, dass niemand mehr wartet.], [#ref(<kap-client-fristen>, supplement: none)],
+    [E44], [Die Operation `self` läuft nie auf dem Strand: beim Start auf dem Thread des Aufrufers, danach nur auf dem Executor ihres Handlers; Abbrüche werden auf den Strand gepostet und gezählt.], [Der Cancellation Slot gehört dem Executor des Handlers; der Zustand wird erst frei, wenn jeder gepostete Abbruch gelaufen ist.], [#ref(<kap-client-strandop>, supplement: none)],
+    [E45], [Arbeit auf dem Executor des Handlers halten, bis `dispatch` zurückgekehrt ist.], [Sonst kann der Kontext des Handlers enden, während ein Thread noch in `dispatch` steckt (F21).], [#ref(<kap-client-strandop>, supplement: none)],
+    [E46], [Ein Aufruf vom Strand aus startet sofort; ein sofortiger Fehler endet nie innerhalb von `async_call`.], [Ein Aufruf aus einem Handler geht vor dem hinaus, was der Handler danach sendet; der Aufrufer sieht keine Fertigstellung vor der Rückkehr.], [#ref(<kap-client-op>, supplement: none)],
+    [E47], [Erneut senden nur bei `retryable` und zugleich `not_executed` oder idempotent.], [Nach einer Zeitüberschreitung kann die Gegenseite den Aufruf ausgeführt haben.], [#ref(<kap-client-wiederholen>, supplement: none)],
+    [E48], [Wartezeiten verdoppeln sich bis zu einer Obergrenze und werden um bis zur Hälfte zufällig gekürzt.], [Clients, die zur selben Zeit scheiterten, kommen nicht zur selben Zeit wieder.], [#ref(<kap-client-wiederholen>, supplement: none)],
+    [E49], [Wiederverbinden als eigene Coroutine, die `close`, `attach` und `async_connect` beenden.], [Ein Ort für Warten und Versuchen; der Abbruch erreicht auch den laufenden Versuch.], [#ref(<kap-client-wiederverbinden>, supplement: none)],
+    [E56], [Nur Aufrufe des Clients werden erneut gesendet, keine Streams, keine Aufrufe über Peers, keine Benachrichtigungen.], [Ein Stream kann schon Elemente geliefert haben; die Verbindung eines Peers kommt nicht wieder; eine Benachrichtigung erfährt nichts von der Gegenseite.], [#ref(<kap-client-wiederholen>, supplement: none)],
+    table.cell(colspan: 4, text(weight: "bold")[Server]),
+    [E19], [Registrieren nur vor dem Start, beim Client vor dem Verbinden; dann wird die Tabelle eingefroren und als `shared_ptr<const handler_table>` geteilt.], [Handler ohne Lock lesen; alle Sitzungen teilen eine Tabelle.], [#ref(<kap-server-typloeschung>, supplement: none), #ref(<kap-nebenlaeufigkeit>, supplement: none)],
+    [E20], [Argumente vor dem Handler umwandeln.], [`invalid_arguments` statt `procedure_failed`.], [#ref(<kap-server-typloeschung>, supplement: none)],
+    [E21], [Handler in `unique_function` mit kleinem Puffer (bis 0.3.0: `shared_ptr` und `std::function`).], [Auch nur verschiebbare Handler; je Handler eine Speicheranforderung und eine Indirektion weniger.], [#ref(<kap-server-typloeschung>, supplement: none), #ref(<kap-techniken>, supplement: none)],
+    [E23], [Ein Strand je Verbindung; Mutexe nur für die Sitzungen des Servers, die Handler des Clients bis zum Verbinden und den geteilten Zustand einer Pipe (bis 0.3.0: nur für die Tabelle der Sitzungen).], [Kein Lock im Datenpfad einer Sitzung; Verbindungen laufen parallel.], [#ref(<kap-nebenlaeufigkeit>, supplement: none)],
+    [E24], [Bei Fehlern der Annahme 100 ms warten.], [Keine enge Schleife, wenn Dateideskriptoren fehlen.], [#ref(<kap-server>, supplement: none)],
+    [E50], [Synchrone Handler auf Wunsch auf einem eigenen Executor; die Argumente werden weiter auf dem Strand umgewandelt.], [Ein blockierender Handler hält die Verbindung nicht auf (F16); Fehler der Umwandlung bleiben dieselben.], [#ref(<kap-server-executor>, supplement: none)],
+    [E51], [Sanftes Stoppen mit `async_stop`: keine neuen Verbindungen, `shutting_down` für neue Aufrufe, laufende Aufrufe zu Ende.], [Clients erfahren, dass sie es erneut versuchen können; nichts bricht mitten im Aufruf ab.], [#ref(<kap-server-stopp>, supplement: none)],
+    table.cell(colspan: 4, text(weight: "bold")[Streams]),
+    [E52], [Kredit auf Anwendungsebene statt Gegendruck von TCP.], [Mehrere Streams teilen sich eine Verbindung; ein langsamer Leser bremst nur seinen Generator.], [#ref(<kap-streams-kredit>, supplement: none)],
+    [E53], [Kredit in Schüben, sobald der Leser ein halbes Fenster genommen hat.], [Nicht jedes Element kostet eine Nachricht; ein Fenster von 16 bringt etwa den dreifachen Durchsatz eines Fensters von 1.], [#ref(<kap-streams-kredit>, supplement: none)],
+    [E54], [Ein synchroner, träger Generator als Handler.], [Er läuft nur, wenn Kredit da ist, und höchstens ein Fenster voraus.], [#ref(<kap-streams-generator>, supplement: none)],
+    [E55], [Elemente über den Kredit hinaus sind ein Protokollfehler.], [Ein Schreiber, der den Kredit missachtet, kann den Leser nicht zum Puffern zwingen.], [#ref(<kap-streams-kredit>, supplement: none)],
+    table.cell(colspan: 4, text(weight: "bold")[Werkzeuge]),
+    [E25], [Werkzeuge fest in `requirements.txt`; CI auf vier Plattformen mit Sanitizern, clang-tidy als Fehler und Fuzzing.], [Lokal und CI prüfen gleich; Lebensdauer- und Wettlauffehler und Eigenheiten der Compiler früh finden.], [#ref(<kap-werkzeuge>, supplement: none)],
+    [E26], [Codeauszüge der Dokumentation über Anker.], [Die Dokumentation folgt dem Code oder lässt sich nicht bauen.], [#ref(<kap-werkzeuge>, supplement: none)],
+    [E57], [UBSan bricht beim ersten Fund ab; Builds mit Sanitizern ohne Recycling kleiner Blöcke.], [Sonst bestehen Tests trotz undefinierten Verhaltens (F30), und ASan sieht wiederverwendete Blöcke nie freigegeben (F29).], [#ref(<kap-werkzeuge>, supplement: none)],
+    [E58], [Fuzzer als Tests, mit Seeds, Wörterbuch und einer Gegenprobe.], [Der Code, der Fremdes liest, sieht auch Eingaben, an die niemand gedacht hat; die Gegenprobe zeigt, dass der Fuzzer findet.], [#ref(<kap-werkzeuge-fuzzing>, supplement: none)],
+    [E59], [Leistung mit einem eigenen Benchmark messen: Median mehrerer Läufe, alter und neuer Stand im Wechsel.], [Der Median ist unempfindlich gegen Ausreißer, und Schwankungen der Maschine treffen beide Stände gleich.], [#ref(<kap-werkzeuge-benchmark>, supplement: none)],
+  ),
+  caption: [Alle Entscheidungen, nach Bereichen. Viele haben in ihrem Kapitel einen eigenen Kasten mit Ausgangslage, Möglichkeiten und Beleg.],
+)
+
+== Funde
+
+Die Funde F1 bis F14 stammen aus Reviews des Codes, die meisten aus dem Lernleitfaden „remote, Inside Out“ zum Stand 619a02d, einige aus der Arbeit an Version 0.3.0 und an diesem Handbuch. F15 bis F17 waren in 0.3.0 offen und sind mit 0.4.0 behoben. F18 bis F33 kamen bei der Arbeit an 0.4.0 hinzu, die meisten aus der CI auf vier Plattformen, aus den Sanitizern und aus Reviews. F34 fand die Durchsicht des Codes für diese Ausgabe des Handbuchs. *Behoben* heißt, eine Änderung beseitigt die Ursache. *Dokumentiert* heißt, das Verhalten ist beabsichtigt, unschädlich oder liegt außerhalb von `remote`, und es ist jetzt beschrieben. *Offen* heißt, es gibt noch keine Änderung.
+
+#figure(
+  table(
+    columns: (auto, 1fr, 1.2fr, auto),
+    table.header[Nr.][Fund][Änderung][Stand],
+    [F1], [Die Nachrichtengröße begrenzte den Speicher nicht: msgpack fordert beim Lesen eines Kopfes an, fünf Bytes konnten bis zu 96 GiB anfordern.], [`unpack_limit` mit `max_elements` und Tiefe 32 (E11). Ohne die Grenzen findet `fuzz_receive` den Fehler in einer Sekunde (@kap-werkzeuge-fuzzing).], [behoben],
+    [F2], [Überlauf der msgid konnte eine Antwort dem falschen Aufruf zustellen.], [Zuerst `emplace` geprüft und Fehler `msgid_in_use`; seit 0.4.0 werden belegte IDs übersprungen (E17).], [behoben],
+    [F3], [Laufende Anfragen hielten ganze Lesepuffer fest, weil jeder String in den Puffer verwies.], [Referenzen erst ab 64 KiB (E12).], [behoben in 0.3.0],
+    [F4], [Die Grenzen änderten das Verhalten für Nutzer, die Version blieb 0.2.0, obwohl das CMake-Paket `SameMinorVersion` angibt.], [Version 0.3.0 und `CHANGELOG.md`.], [behoben in 0.3.0],
+    [F5], [Ein zweites `start()` startete zwei Annahmeschleifen.], [`std::logic_error`.], [behoben],
+    [F6], [Eine doppelte Registrierung ersetzte stillschweigend den ersten Handler.], [`try_emplace` und `std::logic_error`.], [behoben],
+    [F7], [Jede Anfrage forderte einen `std::string` für den Methodennamen an.], [`string_view` und heterogene Suche (E8).], [behoben in 0.3.0],
+    [F8], [Ein `procedure` aus einem temporären `std::string` hielt einen hängenden `string_view`.], [In 0.3.0 ein `consteval`-Konstruktor; seit 0.4.0 ist der Name Template-Argument, und es gibt keinen Konstruktor mehr (E2).], [behoben in 0.3.0],
+    [F9], [`client.h` nutzte `<optional>` und `<chrono>`, ohne sie einzubinden.], [Includes ergänzt.], [behoben in 0.3.0],
+    [F10], [`get_executor` war beim Client `noexcept`, beim Server nicht.], [Beide `noexcept`.], [behoben in 0.3.0],
+    [F11], [Der Test für `max_elements` prüfte nur, dass irgendein Fehler kam; Tests für die Untergrenze 4 und für Grenzen auf dem Client fehlten.], [Test prüft `eof`/`connection_reset`; zwei neue Tests, gegen den Code ohne Untergrenze scheitern gesehen.], [behoben in 0.3.0],
+    [F12], [Der erste Test der Tiefe bestand auch ohne Grenze.], [Verschachtelung in eine gültige Anfrage verpackt.], [behoben],
+    [F13], [Die Grenzen für `str`, `bin` und `ext` in `unpack_limit` prüft msgpack nur bei kopierten Werten.], [Kommentar im Code und @kap-verbindung-grenzen: Die Zählung in `receive()` begrenzt alle Werte.], [dokumentiert],
+    [F14], [README: sprachliche Fehler, `with_timeout` nicht beschrieben.], [README überarbeitet.], [behoben in 0.3.0],
+    [F15], [Kein Gegendruck: Anfragen und Antworten werden ohne Schranke gepuffert.], [`max_in_flight`, Lesepause und `overloaded` (E38 bis E40), Kredit für Streams (E52); siehe @kap-sitzung-gegendruck. Eine Lücke bleibt offen (F34).], [behoben in 0.4.0],
+    [F16], [Synchrone Handler blockieren den Strand ihrer Verbindung.], [Ein eigener Executor je Handler (E50); siehe @kap-server-executor.], [behoben in 0.4.0],
+    [F17], [`add(1.5, 2)` übersetzt, weil `operator()` die üblichen Umwandlungen zulässt.], [Concept `narrowing` und eine gelöschte Überladung (E27); siehe @kap-techniken.], [behoben in 0.4.0],
+    [F18], [Die ID eines abgebrochenen oder abgelaufenen Aufrufs wurde sofort frei; seine späte Antwort konnte einen späteren Aufruf mit derselben ID erreichen.], [Die ID bleibt bis zur späten Antwort reserviert (E17).], [behoben in 0.4.0],
+    [F19], [Der Client ignorierte Anfragen der Gegenseite, die so nie eine Antwort bekam.], [Er antwortet mit `unknown_procedure`, und er kann eigene Prozeduren bedienen (E37).], [behoben in 0.4.0],
+    [F20], [Ein Lesevorgang, der auf eine Pipe wartete, besaß die Sitzung, die die Pipe besaß, die ihn besaß; das Zerstören des Kontexts brach den Zyklus nicht. LeakSanitizer meldete das Leck unter Linux, Apple Clang hat keinen.], [Ein Dienst des Ausführungskontexts zerstört beim Herunterfahren die wartenden Operationen (E36).], [behoben in 0.4.0],
+    [F21], [Ein Aufruf, der auf dem Executor eines anderen `io_context` endet, kehrte mit `dispatch` dorthin zurück; der Kontext konnte leerlaufen und zerstört werden, während der Thread noch in `dispatch` steckte. ThreadSanitizer fand den Wettlauf.], [Arbeit auf dem Executor halten, bis `dispatch` zurückgekehrt ist (E45); ein Test mit einem Executor, der nach dem Einreihen anhält.], [behoben in 0.4.0],
+    [F22], [Ein Test rief ein temporäres Lambda als Coroutine auf und wartete erst später auf sie; ihre Captures hingen. Im Release-Build mit GCC stürzte der Test ab.], [Der Client wird als Parameter übergeben statt gefangen; eine Coroutine behält ihre Parameter, nicht ihr Lambda.], [behoben in 0.4.0],
+    [F23], [Namen, die andere verdecken: Parameter namens `message` wie der Typalias (GCC) und ein lokales Flag wie ein Member der Fixture (GCC `-Wshadow`, MSVC C4458). Clang warnte nicht.], [Umbenannt; mit Warnungen als Fehlern brachen sonst die Builds.], [behoben in 0.4.0],
+    [F24], [MSVC lehnte die konstanten Tabellen von `unique_function` ab, weil es Lambdas dort nicht in Funktionszeiger umwandelte, und warnte bei benannten Initialisierern (C4268).], [Statische Memberfunktionen, `std::destroy_at` und ein `constexpr`-Konstruktor; siehe @kap-techniken.], [behoben in 0.4.0],
+    [F25], [MSVC lässt ein Lambda kein lokales `constexpr`-Objekt benutzen, das es nicht gefangen hat, auch nicht mit `[&]`.], [Die Prozeduren der Tests sind `static`.], [behoben in 0.4.0],
+    [F26], [Die Objektdatei der Tests von Client und Server überschritt die Zahl der Abschnitte, die MSVC erlaubt (C1128).], [`/bigobj` für alle Ziele des Projekts.], [behoben in 0.4.0],
+    [F27], [Unter Windows scheiterte das Binden eines Unix-Domain-Sockets mit `reuse_address` (WSAEOPNOTSUPP).], [Der Test schaltet `reuse_address` ab.], [behoben in 0.4.0],
+    [F28], [Der statische Analysator meldet gegen libstdc++ ein Leck des Argumentpuffers in `async_call`.], [Fehlalarm, LeakSanitizer findet nichts; mit `NOLINT` und Begründung unterdrückt.], [dokumentiert],
+    [F29], [Asios Recycling kleiner Blöcke verbirgt Zugriffe nach der Freigabe vor AddressSanitizer.], [Builds mit Sanitizern ohne Recycling (E57).], [behoben in 0.4.0],
+    [F30], [UBSan meldete und lief weiter; ein Test mit undefiniertem Verhalten bestand.], [`-fno-sanitize-recover=undefined` (E57).], [behoben in 0.4.0],
+    [F31], [msgpack-cxx 7.0.0 benutzt `std::remove_volatile`, ohne `<type_traits>` einzubinden; mit der libc++ von LLVM übersetzt es nicht.], [`-include type_traits`, beschrieben im README und in @kap-werkzeuge-fuzzing.], [dokumentiert],
+    [F32], [Clang 23 warnte vor benannten Initialisierern, die eines der beiden möglichen Ziele eines Aufrufs ausließen.], [Das Ziel ist eine Variante, `call_target`.], [behoben in 0.4.0],
+    [F33], [Eine Prozedur namens `remote.cancel` ließ sich aufrufen, aber nie als Benachrichtigung, weil die Sitzung diese Benachrichtigungen selbst nimmt.], [Der Präfix „remote.“ ist reserviert (E31).], [behoben in 0.4.0],
+    [F34], [An der Grenze von `max_in_flight` liest eine Seite weiter, solange sie auf eine eigene Antwort wartet oder einen Stream bedient, der auf Kredit wartet, und beantwortet jede weitere Anfrage mit einer Ablehnung (`overloaded`, beim Auslaufen `shutting_down`), die keinen Platz belegt. Schickt die Gegenseite weiter Anfragen und liest selbst nichts, wächst die Schreib-Queue ohne Grenze: begrenzt nur durch `call_timeout`, voreingestellt aus, und im Fall des Streams gar nicht, denn den Kredit gewährt die Gegenseite. So kann ein Client einen Server mit Stream-Prozeduren zum unbegrenzten Puffern bringen.], [Noch keine. Denkbar: Ablehnungen bis zu ihrem Schreiben gegen ein kleines eigenes Budget zählen und an dessen Ende die Verbindung schließen oder das Lesen anhalten, oder die Schreib-Queue der Verbindung begrenzen; siehe @kap-sitzung-gegendruck und @kap-ausblick.], [offen],
+  ),
+  caption: [Funde und ihr Stand.],
+)
+
+#fragen(
+  [Welche drei Entscheidungen prägen `remote` am stärksten, und warum?],
+  [Welcher Fund war der schwerste, und wie wurde er entdeckt?],
+  [Warum gehört zu einer Änderung der Grenzen eine neue Minor-Version?],
+  [Welche Funde von 0.4.0 zeigten sich nur auf einer Plattform oder nur mit einem bestimmten Werkzeug, und was folgt daraus für die CI?],
+  [Welche Entscheidungen von 0.3.0 hat 0.4.0 geändert, und was war jeweils der Anlass?],
+)
