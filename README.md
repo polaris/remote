@@ -381,7 +381,7 @@ notification  [2, method, params]
 
 On failure, the server sends `[code, message]` as the error object, where `code` is a value of `remote::error`. The client accepts any error object; errors from other msgpack-rpc implementations are reported as `procedure_failed`.
 
-Method names that start with `remote.` are reserved for extensions, which are notifications, so that other implementations can ignore them:
+Method names that start with `remote.` are reserved for extensions, and `add_procedure` does not compile for a procedure with such a name. The extensions are notifications, so that other implementations can ignore them:
 
 ```
 remote.cancel  [msgid]          the caller no longer waits for the response to msgid

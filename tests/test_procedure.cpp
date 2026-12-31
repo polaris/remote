@@ -6,6 +6,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <boost/asio/any_io_executor.hpp>
 #include <boost/asio/awaitable.hpp>
 
 #include <array>
@@ -36,12 +37,28 @@ inline constexpr remote::procedure<"echo", std::string(const std::string &)> ech
 inline constexpr remote::procedure<"get", std::optional<std::string>(std::string), remote::idempotent> get;
 inline constexpr remote::procedure<"count", remote::stream<int>(int)> count;
 
+// Names that start with "remote." belong to the library.
+inline constexpr remote::procedure<"remote.ping", void()> reserved;
+inline constexpr remote::procedure<"remote", void()> unreserved;
+inline constexpr remote::procedure<"remotely.ping", void()> unreserved_too;
+
 template<typename Procedure, typename... Ts>
 concept callable_with = requires(const Procedure &proc, Ts &&... args) { proc(std::forward<Ts>(args)...); };
 
 template<typename Procedure, typename Handler>
 concept registrable = requires(remote::server &server, const Procedure &proc, Handler handler) {
     server.add_procedure(proc, std::move(handler));
+};
+
+template<typename Procedure, typename Handler>
+concept registrable_on_executor = requires(remote::server &server, const Procedure &proc,
+                                           const boost::asio::any_io_executor &executor, Handler handler) {
+    server.add_procedure(proc, executor, std::move(handler));
+};
+
+template<typename Procedure, typename Handler>
+concept registrable_on_client = requires(remote::client &client, const Procedure &proc, Handler handler) {
+    client.add_procedure(proc, std::move(handler));
 };
 
 template<typename Result>
@@ -143,6 +160,15 @@ static_assert(registrable<decltype(get), std::optional<std::string> (*)(std::str
 static_assert(openable<remote::stream<int>>);
 static_assert(!openable<int>);
 static_assert(!openable<void>);
+
+// Neither a server nor a client registers a handler under a name that belongs to the library.
+static_assert(!registrable<decltype(reserved), void (*)()>);
+static_assert(!registrable_on_executor<decltype(reserved), void (*)()>);
+static_assert(!registrable_on_client<decltype(reserved), void (*)()>);
+static_assert(registrable<decltype(unreserved), void (*)()>);
+static_assert(registrable<decltype(unreserved_too), void (*)()>);
+static_assert(registrable_on_executor<decltype(unreserved), void (*)()>);
+static_assert(registrable_on_client<decltype(unreserved), void (*)()>);
 
 // A service rejects duplicate names.
 using example_service = remote::service<add, echo, get>;

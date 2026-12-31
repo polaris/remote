@@ -174,13 +174,13 @@ public:
     /// Must be called before the client connects. Throws std::logic_error if it has connected
     /// or a procedure with the same name is already registered.
     template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
-        requires handler_for<Handler, Result, Args...>
+        requires handler_for<Handler, Result, Args...> && (!detail::reserved_name(Name.view()))
     void add_procedure(const procedure<Name, Result(Args...), Properties...> &proc, Handler handler);
 
     /// Registers a synchronous handler that runs on the given executor, just like the
     /// server::add_procedure overload that takes one.
     template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
-        requires synchronous_handler_for<Handler, Result, Args...>
+        requires synchronous_handler_for<Handler, Result, Args...> && (!detail::reserved_name(Name.view()))
     void add_procedure(const procedure<Name, Result(Args...), Properties...> &proc,
                        const boost::asio::any_io_executor &executor, Handler handler);
 
@@ -260,13 +260,13 @@ private:
 };
 
 template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
-    requires handler_for<Handler, Result, Args...>
+    requires handler_for<Handler, Result, Args...> && (!detail::reserved_name(Name.view()))
 void client::add_procedure(const procedure<Name, Result(Args...), Properties...> &proc, Handler handler) {
     impl_->add_handler(proc.name(), detail::make_handler<Result, Args...>(std::move(handler)));
 }
 
 template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
-    requires synchronous_handler_for<Handler, Result, Args...>
+    requires synchronous_handler_for<Handler, Result, Args...> && (!detail::reserved_name(Name.view()))
 void client::add_procedure(const procedure<Name, Result(Args...), Properties...> &proc,
                            const boost::asio::any_io_executor &executor, Handler handler) {
     impl_->add_handler(proc.name(), detail::make_handler_on<Result, Args...>(executor, std::move(handler)));

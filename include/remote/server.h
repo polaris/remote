@@ -73,10 +73,13 @@ public:
     /// generator is destroyed where it last yielded. A notification of a stream procedure does
     /// not run the handler.
     ///
+    /// A procedure whose name starts with "remote." does not compile here: such names belong to
+    /// the library.
+    ///
     /// Must be called before start(). Throws std::logic_error if the server has been started
     /// or a procedure with the same name is already registered.
     template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
-        requires handler_for<Handler, Result, Args...>
+        requires handler_for<Handler, Result, Args...> && (!detail::reserved_name(Name.view()))
     void add_procedure(const procedure<Name, Result(Args...), Properties...> &proc, Handler handler);
 
     /// Registers a synchronous handler that runs on the given executor, a thread_pool's for
@@ -94,7 +97,7 @@ public:
     ///
     /// Must be called before start(), like the overload without an executor.
     template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
-        requires synchronous_handler_for<Handler, Result, Args...>
+        requires synchronous_handler_for<Handler, Result, Args...> && (!detail::reserved_name(Name.view()))
     void add_procedure(const procedure<Name, Result(Args...), Properties...> &proc,
                        const boost::asio::any_io_executor &executor, Handler handler);
 
@@ -145,13 +148,13 @@ private:
 };
 
 template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
-    requires handler_for<Handler, Result, Args...>
+    requires handler_for<Handler, Result, Args...> && (!detail::reserved_name(Name.view()))
 void server::add_procedure(const procedure<Name, Result(Args...), Properties...> &proc, Handler handler) {
     add_handler(proc.name(), detail::make_handler<Result, Args...>(std::move(handler)));
 }
 
 template<fixed_string Name, typename Result, typename... Args, typename... Properties, typename Handler>
-    requires synchronous_handler_for<Handler, Result, Args...>
+    requires synchronous_handler_for<Handler, Result, Args...> && (!detail::reserved_name(Name.view()))
 void server::add_procedure(const procedure<Name, Result(Args...), Properties...> &proc,
                            const boost::asio::any_io_executor &executor, Handler handler) {
     add_handler(proc.name(), detail::make_handler_on<Result, Args...>(executor, std::move(handler)));
